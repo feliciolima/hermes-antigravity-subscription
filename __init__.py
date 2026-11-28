@@ -404,6 +404,13 @@ class _LazyModelCapabilities(dict):
 
 
 _PROFILE_FIELD_NAMES = {f.name for f in fields(ProviderProfile)}
+if "auth_handler" in _PROFILE_FIELD_NAMES:
+    # `hermes auth add|status|logout|refresh` for this provider (multiple accounts on the credential pool).
+    try:
+        from .account_auth import auth_handler as _auth_handler
+    except ImportError:
+        from account_auth import auth_handler as _auth_handler
+    _PROFILE_EXTRA_FIELDS["auth_handler"] = _auth_handler
 if "supports_streaming" in _PROFILE_FIELD_NAMES:
     _PROFILE_EXTRA_FIELDS["supports_streaming"] = True
 if "models_dev_id" in _PROFILE_FIELD_NAMES:

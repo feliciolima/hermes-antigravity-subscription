@@ -60,8 +60,10 @@ _FAKE_AGY = textwrap.dedent(
         if token_text() is None:
             if os.environ.get("FAKE_AGY_SIGNIN"):
                 gem.mkdir(parents=True, exist_ok=True)
-                (gem / os.environ.get("FAKE_AGY_TOKEN_NAME", "jetski-standalone-oauth-token")).write_text(
+                (gem / os.environ.get("FAKE_AGY_FILE_NAME", "jetski-standalone-oauth-token")).write_text(
                     os.environ["FAKE_AGY_SIGNIN"] + " fake-token-body")
+            elif os.environ.get("FAKE_AGY_EXIT0_NO_TOKEN"):
+                sys.exit(0)
             else:
                 print("Authentication required.", file=sys.stderr)
                 sys.exit(1)
@@ -74,7 +76,7 @@ _FAKE_AGY = textwrap.dedent(
                     "buckets": [{{"id": "w", "name": "Weekly", "window": "weekly",
                                  "remaining_fraction": 0.5, "reset_time": "2026-12-01T00:00:00Z"}}]}}]}}}},
             }}))
-            sys.exit(0)
+            sys.exit(int(os.environ.get("FAKE_AGY_EXIT", "0")))
     sys.exit(0)
     '''
 )

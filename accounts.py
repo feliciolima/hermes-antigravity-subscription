@@ -235,20 +235,25 @@ def require_signed_in(account: Account) -> Account:
     return account
 
 
+def check_registrable(label: str) -> None:
+    """Raise InvalidLabel if ``label`` is unusable as a new account (bad characters, case collision)."""
+    validate_label(label)
+    existing = [a.label for a in list_accounts()]
+    if label not in existing and label.lower() in {e.lower() for e in existing}:
+        raise InvalidLabel(f'Account "{label}" collides with an existing label that differs only by case.')
+
+
 def register_account(label: str) -> tuple[Account, bool]:
     """Create the account home and its pool row. Returns (account, is_first_account).
 
     Re-registering the same label keeps the existing row. A label that differs only by
     case is refused: Hermes matches labels case-insensitively.
     """
-    validate_label(label)
+    check_registrable(label)
     existing = [a.label for a in list_accounts()]
-    if label in existing:
-        ensure_account_home(label)
-        return Account(label), False
-    if label.lower() in {e.lower() for e in existing}:
-        raise InvalidLabel(f'Account "{label}" collides with an existing label that differs only by case.')
     ensure_account_home(label)
+    if label in existing:
+        return Account(label), False
     from agent.credential_pool import AUTH_TYPE_API_KEY, PooledCredential, load_pool
 
     pool = load_pool(PROVIDER_NAME)
