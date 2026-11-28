@@ -346,8 +346,13 @@ def resolve_agy_command() -> str:
     return "agy"
 
 
-def resolve_real_token_path() -> Path | None:
+def resolve_real_token_path(config_dir: str | Path | None = None) -> Path | None:
     """Locate the authentic Antigravity OAuth token on the host.
+
+    ``config_dir`` is a registered account's own config directory. It behaves like
+    ANTIGRAVITY_CONFIG_DIR and is stricter: only that directory is consulted, never
+    ``~/.gemini`` or ``/root``, so an account without a token resolves to None
+    instead of borrowing another login.
 
     ANTIGRAVITY_CONFIG_DIR is an override, not a hint: when it is set to a
     directory without a token, the explicit configuration wins and the
@@ -355,7 +360,7 @@ def resolve_real_token_path() -> Path | None:
     stray /root token satisfy auth for a user who deliberately pointed
     ANTIGRAVITY_CONFIG_DIR somewhere else.
     """
-    token_dir = os.getenv("ANTIGRAVITY_CONFIG_DIR", "").strip()
+    token_dir = str(config_dir) if config_dir else os.getenv("ANTIGRAVITY_CONFIG_DIR", "").strip()
     if token_dir:
         config_path = Path(token_dir)
         for filename in _TOKEN_FILENAMES:
@@ -379,7 +384,7 @@ def resolve_real_token_path() -> Path | None:
     return None
 
 
-def sync_isolated_token(isolated_home: str | Path) -> bool:
+def sync_isolated_token(isolated_home: str | Path, config_dir: str | Path | None = None) -> bool:
     """Point the isolated home's oauth token at the REAL token, freshly.
 
     Multiple agy processes share one Google account (the user's own `agy`
@@ -389,7 +394,7 @@ def sync_isolated_token(isolated_home: str | Path) -> bool:
     follows the real file automatically, so this only relinks when the link
     went stale or the layout fell back to a hardlink/copy.
     """
-    real_token = resolve_real_token_path()
+    real_token = resolve_real_token_path(config_dir)
     if not real_token or not _is_existing_file(real_token):
         return False
     isolated_token = (
@@ -751,17 +756,18 @@ def _macos_keychain_present() -> bool:
     return all(marker in stdout for marker in _SECURITY_HIT_MARKERS)
 
 
-def is_authenticated() -> bool:
+def is_authenticated(config_dir: str | Path | None = None) -> bool:
     """Verify that the user has an active Antigravity OAuth session.
 
     Zero-Exfiltration compliance: We only verify file presence and non-zero
     size, or credential existence in the OS keyring. We NEVER read, parse, or
     transmit the token contents.
     """
-    token_path = resolve_real_token_path()
+    token_path = resolve_real_token_path(config_dir)
     if not token_path:
         # An explicit ANTIGRAVITY_CONFIG_DIR still wins (see resolve_real_token_path).
-        explicit_dir = os.getenv("ANTIGRAVITY_CONFIG_DIR", "").strip()
+        # A registered account is explicit too: it never reaches a keyring session.
+        explicit_dir = str(config_dir or "") or os.getenv("ANTIGRAVITY_CONFIG_DIR", "").strip()
         if os.name == "nt" and not explicit_dir:
             return _windows_credential_present()
         # sys.platform is the right discriminator here, while the nt branch above
@@ -841,13 +847,13 @@ def reap_orphaned_plugin_workers() -> int:
     return reaped
 
 
-def setup_isolated_home(cwd: Path | str) -> tuple[Path, Path]:
+def setup_isolated_home(cwd: Path | str, config_dir: str | Path | None = None) -> tuple[Path, Path]:
     """Create isolated HOME inside cwd and link authentic oauth token."""
     isolated_home = Path(cwd) / "home"
     isolated_gemini_dir = isolated_home / ".gemini" / "antigravity-cli"
     isolated_gemini_dir.mkdir(parents=True, exist_ok=True)
 
-    real_token = resolve_real_token_path()
+    real_token = resolve_real_token_path(config_dir)
     if real_token and _is_existing_file(real_token):
         # Reused cwd: a previous run may have selected the OTHER known
         # basename (e.g. a pre-upgrade agy1.1 run linked
@@ -895,7 +901,8 @@ def setup_isolated_home(cwd: Path | str) -> tuple[Path, Path]:
                     with contextlib.suppress(OSError):
                         shutil.copy2(real_token, isolated_token)
 
-    _link_macos_keychains(isolated_home)
+    if config_dir is None:
+        _link_macos_keychains(isolated_home)
     return isolated_home, isolated_gemini_dir
 
 
@@ -998,6 +1005,10 @@ def _filtered_parent_env() -> dict[str, str]:
     }
 
 
+# A fixed SSH_CONNECTION value for account mode. agy only has to see the variable
+# ("Using file-based token storage because SSH session detected").
+_ACCOUNT_SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 22"
+
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 
 
@@ -1026,10 +1037,14 @@ def apply_proxy_env(env: dict[str, str], proxy: str | None) -> None:
     env["NO_PROXY"] = env["no_proxy"] = ",".join(entries.values())
 
 
-def build_child_env(isolated_home: Path | str) -> dict[str, str]:
+def build_child_env(isolated_home: Path | str, account_mode: bool = False) -> dict[str, str]:
     """Construct child environment isolating home and session storage on POSIX and Windows.
 
     Credential-looking variables from the parent (Hermes) environment are not passed to agy.
+
+    ``account_mode`` is for a registered account: SSH_CONNECTION is always set so agy keeps
+    its token in a file inside the account home (never the keyring), and the D-Bus address
+    is dropped so no keyring session is reachable even if that detection changes.
     """
     env = _filtered_parent_env()
     home_str = str(isolated_home)
@@ -1048,7 +1063,10 @@ def build_child_env(isolated_home: Path | str) -> dict[str, str]:
     # token file exists, strip these variables so agy falls back to keyring auth.
     # Preserve SSH_AUTH_SOCK so agy tools can still use ssh-agent for git over SSH.
     # See soyelmismo/hermes-antigravity-subscription#18.
-    if os.name != "nt" and resolve_real_token_path() is None:
+    if account_mode:
+        env["SSH_CONNECTION"] = _ACCOUNT_SSH_CONNECTION
+        env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    elif os.name != "nt" and resolve_real_token_path() is None:
         for var in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
             env.pop(var, None)
 
