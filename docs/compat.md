@@ -8,6 +8,10 @@ The plugin depends on undocumented `agy` behaviour. Record the known-good combin
 | :--- | :--- | :--- | :--- | :--- |
 | 2026-11-28 | 1.5.19 | v0.23.4 (2026.9.24) | `feat/multi-account` (unit tests only) | Phase 1 read-only investigation and the hermetic test suite. **No real sign-in and no live request has been run.** Acceptance on the VPS (owner present for the sign-ins) is pending; this row is not yet a known-good record. |
 
+## Platforms
+
+The account design (file token storage forced by `SSH_CONNECTION`, no D-Bus, token under `<account home>/.gemini/antigravity-cli/`) was observed on Linux with agy 1.5.19 only. On macOS and Windows agy keeps its session in the system keychain or Credential Manager unless it is told otherwise; whether `SSH_CONNECTION` forces file storage there is not verified. Treat multiple accounts as Linux-only until it is.
+
 ## What breaks when agy changes
 
 | Dependency | Where it lives | Symptom when it changes |
