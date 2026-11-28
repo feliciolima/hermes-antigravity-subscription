@@ -246,7 +246,9 @@ Multiple agy sessions on one account contend for the shared OAuth token: whoever
 | `ANTIGRAVITY_COMMAND` | `agy` | Path to the `agy` binary. Also checks `AGY_CLI_PATH` and `ANTIGRAVITY_CLI_PATH`. |
 | `ANTIGRAVITY_ARGS` | (none) | Extra arguments to pass to the `agy` subprocess. |
 | `ANTIGRAVITY_DISABLE_CUSTOM_AGENT` | `false` | `1`, `true`, `yes` or `on`: spawn `agy`'s default agent instead of the plugin's `hermes-inference-backend` agent. The default agent brings back `agy`'s persona prompt and built-in tools. |
-| `ANTIGRAVITY_CONFIG_DIR` | (none) | Override the config directory, bypassing keyring and token-file detection. |
+| `ANTIGRAVITY_CONFIG_DIR` | (none) | Override the config directory, bypassing keyring and token-file detection. When set it wins and registered accounts are ignored (see [Multiple accounts](#multiple-accounts)). |
+| `ANTIGRAVITY_ACCOUNT` | (none) | Serve this session from the named registered account instead of the pool's priority-0 row. An unregistered label is an error. |
+| `ANTIGRAVITY_ACCOUNTS_DIR` | `~/.agy-accounts` | Parent directory of the per-account sign-in directories. |
 | `ANTIGRAVITY_DEBUG_PROMPT_DIR` | (none) | Directory to dump outgoing prompts sent to `agy` for offline diagnosis. |
 | `ANTIGRAVITY_WORKER_IDLE_SECONDS` | `900` | Terminate the persistent `agy` worker after this many seconds without a finished turn. The next turn starts a fresh worker with the full prompt. `0` or a negative value disables the bound. |
 | `ANTIGRAVITY_WORKER_ABANDON_SECONDS` | one idle window | Terminate a worker that stays silent **and** burns no CPU for this long while its turn still holds the worker lock — the state an abandoned stream leaves behind, because its `finally` runs only when the reference cycle is collected. Silence alone is not enough: a live turn can be quiet for minutes while it reasons, and callers may set a read deadline longer than the grace, so the check also requires under `1` CPU-second of progress since the worker last spoke (Linux only, `/proc/<pid>/stat`; where CPU time cannot be read the worker is left alone). The default is one idle window floored at one read deadline plus a minute (`360`); an explicit value is honoured verbatim. `0` or a negative value disables the check and restores the old re-arm-forever behaviour. |
@@ -316,6 +318,51 @@ The provider profile implements `fetch_account_usage()`, exposing subscription q
 Note: Custom plugin tools and slash commands are not available for `kind: model-provider` plugins because Hermes core skips calling `register(ctx)` for model providers (`hermes_cli/plugins_discovery.py:286`, `hermes_cli/plugin_validate.py:253-258`). All quota visibility is provided through the native `fetch_account_usage()` interface.
 
 Quota queries execute `agy -p "/usage" --output-format json` under an isolated HOME environment without consuming any model tokens or inference turns. Results are cached thread-safely for 60 seconds. Refreshes use single-flight execution so concurrent callers share a single subprocess. An unforced query failure serves the stale cache. Distinct quota groups reported by `agy` (such as Gemini 4 Argon on paid plans alongside pooled Gemini Models) retain distinct labels in `/usage`.
+
+---
+
+## Multiple accounts
+
+Register several Antigravity accounts, each with its own sign-in, and choose which one serves requests. Accounts live in Hermes' native credential pool, so the commands are Hermes' own.
+
+```bash
+hermes auth add antigravity-subscription-directsdk --label work     # sign in (agy prints a Google URL)
+hermes auth add antigravity-subscription-directsdk --label second
+hermes auth list antigravity-subscription-directsdk                  # accounts, the first row serves
+hermes auth status antigravity-subscription-directsdk                # sign-in state and quota per account
+hermes auth priority antigravity-subscription-directsdk second 0     # switch: this account now serves
+hermes auth remove antigravity-subscription-directsdk second         # unregister (the sign-in directory stays)
+ANTIGRAVITY_ACCOUNT=second hermes chat ...                           # this session only; the stored choice is unchanged
+```
+
+**Which account serves.** In this order:
+
+1. `ANTIGRAVITY_CONFIG_DIR` set: upstream behaviour, the explicit directory wins and accounts are ignored (one warning is logged).
+2. `ANTIGRAVITY_ACCOUNT=<label>`: that registered account, or an error if it is not registered.
+3. The credential pool's priority-0 row (`hermes auth priority ... <label> 0` moves an account there). The first account you add is active; later ones are not until you switch.
+4. No account registered: upstream single-account behaviour, byte for byte.
+
+**Fail closed.** With at least one account registered, a request is served by the selected account's own sign-in or it fails with a clear error. It is never served by another registered account, by the host's default `agy` login (`~/.gemini`), by `/root`, or by a keyring session:
+
+- the token is looked up only inside the account's own directory;
+- `agy` always runs with `SSH_CONNECTION` set (file token storage, no keyring), without a D-Bus address, with auto-update off, in a throwaway HOME that links only that account's token. This holds for the client, `/usage`, the `agy models` probe, the version probe and sign-in;
+- the model catalog, the quota snapshot and the client are bound to the account: one is never reused for another. A client binds its account when it is created; a later switch affects clients created afterwards. Whether a running Hermes process (a gateway, for example) creates a new client for its next session is Hermes' behaviour, not verified here: restart the process to be sure. One process serves one selection at a time.
+- an unknown label, an unreadable credential pool or a selected account without a token raises an error; nothing falls back.
+
+**Where things live.**
+
+| What | Where |
+| :--- | :--- |
+| Account list and order | Hermes credential pool (`auth.json` under the Hermes home): a label and a placeholder token, never a credential. A profile with no rows of its own reads the global root's rows, as for any pooled provider. |
+| Sign-in of one account | `~/.agy-accounts/<label>/` (mode `0700`), written by `agy` itself. Override the parent with `ANTIGRAVITY_ACCOUNTS_DIR`. |
+
+The plugin never reads token contents, never copies a token, stores no e-mail address and never deletes an account directory. The directory is derived from the validated label (`[A-Za-z0-9._-]`, 1 to 64 characters, not starting with `.`); a `home` value in a pool row is ignored.
+
+**Sign-in.** `hermes auth add ... --label X` runs `agy -p "/usage" --output-format json` with the account directory as HOME and your terminal attached. It succeeds only if agy then leaves a token file in that directory; the exit code is not trusted, there is exactly one attempt, and a failure registers nothing. `agy` waits 60 seconds for the browser step and no way to extend that is confirmed: if it runs out, run the command again instead of looping. Where agy puts the token file after a real sign-in (the name `jetski-standalone-oauth-token` is the one observed in agy 1.5.19) is checked at the first real sign-in; if agy uses another name or place, the command fails and lists the file names it found.
+
+**Not included.** No automatic rotation or failover (a 429 is reported; switch by hand), no `model@label` in `/model`, no stored e-mail addresses. Google's terms treat access through third-party software as a possible breach and its FAQ says automated rotation is not supported on consumer plans; manual selection is the lower-exposure design but does not remove the risk. Do not use a primary Google account.
+
+**Fork notes.** This fork keeps the plugin id, so a catalog entry with the same id can replace it on `hermes plugins update`: keep auto-update off for `antigravity-subscription-directsdk` and check `hermes plugins show antigravity-subscription-directsdk` after any update. Known-good versions and the procedure when `agy` updates are in [`docs/compat.md`](docs/compat.md); `scripts/smoke.sh <label>` checks one account.
 
 ---
 
