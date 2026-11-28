@@ -5,10 +5,17 @@ from __future__ import annotations
 import importlib
 import logging
 import re
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any
+
+try:
+    from . import accounts as _accounts
+except ImportError:
+    import accounts as _accounts
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +125,44 @@ _catalog_lock = threading.Lock()
 _catalog_cache: tuple[float, dict[str, tuple[str, ...]], float] | None = None
 _catalog_warned_at = float("-inf")
 
+# Account mode: one snapshot per registered account, keyed by label, so a catalog
+# probed for one account is never served for another. The default slot above stays
+# the upstream single-account cache and is used only when no account is selected.
+_account_catalog_cache: dict[str, tuple[float, dict[str, tuple[str, ...]], float]] = {}
+
+# Scope arguments: ``_AMBIENT`` resolves the selection now (Hermes-side callers that
+# have no client), an Account scopes to that account, None is upstream behaviour.
+_AMBIENT = object()
+# The selected account cannot be used (unknown label, unreadable pool): no probe, no snapshot.
+_BLOCKED = object()
+
+
+def _scope(account: Any) -> Any:
+    """Account, None (upstream single account) or _BLOCKED for the given scope argument."""
+    if account is _AMBIENT:
+        try:
+            return _accounts.resolve_selected()
+        except _accounts.AccountError:
+            logger.debug("Antigravity account selection unusable; no catalog", exc_info=True)
+            return _BLOCKED
+    return account
+
+
+def _get_cache(scope: Any):
+    if scope is None:
+        return _catalog_cache
+    if scope is _BLOCKED:
+        return None
+    return _account_catalog_cache.get(scope.label)
+
+
+def _set_cache(scope: Any, value) -> None:
+    global _catalog_cache
+    if scope is None:
+        _catalog_cache = value
+    elif scope is not _BLOCKED:
+        _account_catalog_cache[scope.label] = value
+
 
 def _normalize_effort(effort: str | None) -> str | None:
     if not effort:
@@ -176,8 +221,45 @@ def parse_catalog(text: str) -> dict[str, tuple[str, ...]]:
     }
 
 
+def _run_models_probe(scope: Any, timeout: float):
+    """Run `agy models`. In account mode it runs in an isolated HOME holding only that account's token."""
+    try:
+        from .process import _no_window, build_child_env, resolve_agy_command, setup_isolated_home
+    except ImportError:
+        from process import _no_window, build_child_env, resolve_agy_command, setup_isolated_home
+
+    if scope is None:
+        return subprocess.run(
+            [resolve_agy_command(), "models"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            **_no_window(),
+        )
+    if not _accounts.has_token(scope):
+        raise RuntimeError(f'account "{scope.label}" has no sign-in')
+    tmp_dir = tempfile.mkdtemp(prefix="hermes_agy_models_")
+    try:
+        isolated_home, _ = setup_isolated_home(tmp_dir, config_dir=scope.config_dir)
+        return subprocess.run(
+            [resolve_agy_command(), "models"],
+            env=build_child_env(isolated_home, account_mode=True),
+            cwd=tmp_dir,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            **_no_window(),
+        )
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def load_catalog(
-    timeout: float = 15.0, *, only_if_stale: bool = False, max_age: float | None = None
+    timeout: float = 15.0,
+    *,
+    only_if_stale: bool = False,
+    max_age: float | None = None,
+    account: Any = _AMBIENT,
 ) -> dict[str, tuple[str, ...]]:
     """Run `agy models`, cache the parsed result, and return it.
 
@@ -192,27 +274,24 @@ def load_catalog(
     A failed probe keeps the last good snapshot in the cache (under the
     failure TTL), so effort resolution keeps answering from the account's
     real catalog instead of the built-in table while agy is unavailable.
+
+    ``account`` scopes the probe and the cache to one registered account (an
+    Account), to upstream behaviour (None), or, by default, to whatever the
+    selection is right now. An unusable selection returns {} and never probes.
     """
-    global _catalog_cache, _catalog_warned_at
-    try:
-        from .process import _no_window, resolve_agy_command
-    except ImportError:
-        from process import _no_window, resolve_agy_command
+    global _catalog_warned_at
+    scope = _scope(account)
+    if scope is _BLOCKED:
+        return {}
 
     with _catalog_lock:
         if only_if_stale:
-            fresh = _cached_catalog(max_age=max_age)
+            fresh = _cached_catalog(max_age=max_age, account=scope)
             if fresh is not None:
                 return fresh
-        previous = _catalog_cache
+        previous = _get_cache(scope)
         try:
-            res = subprocess.run(
-                [resolve_agy_command(), "models"],
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                **_no_window(),
-            )
+            res = _run_models_probe(scope, timeout)
             catalog = parse_catalog(res.stdout)
             failure = "" if catalog else f"exit {res.returncode}, no model ids in output"
         except Exception as exc:
@@ -221,7 +300,7 @@ def load_catalog(
             logger.debug("Antigravity model catalog probe failed", exc_info=True)
         now = time.monotonic()
         if catalog:
-            _catalog_cache = (now + _CATALOG_TTL_SECONDS, catalog, now)
+            _set_cache(scope, (now + _CATALOG_TTL_SECONDS, catalog, now))
             return catalog
         if now - _catalog_warned_at >= _CATALOG_FAILURE_TTL_SECONDS:
             _catalog_warned_at = now
@@ -232,13 +311,13 @@ def load_catalog(
                 int(_CATALOG_FAILURE_TTL_SECONDS),
             )
         kept = previous[1] if previous is not None and previous[1] else {}
-        _catalog_cache = (now + _CATALOG_FAILURE_TTL_SECONDS, kept, now)
+        _set_cache(scope, (now + _CATALOG_FAILURE_TTL_SECONDS, kept, now))
         return catalog
 
 
-def _cached_catalog(*, max_age: float | None = None) -> dict[str, tuple[str, ...]] | None:
+def _cached_catalog(*, max_age: float | None = None, account: Any = _AMBIENT) -> dict[str, tuple[str, ...]] | None:
     """The cached catalog while it is unexpired and, with `max_age`, recently probed."""
-    cache = _catalog_cache
+    cache = _get_cache(_scope(account))
     if cache is None:
         return None
     now = time.monotonic()
@@ -249,15 +328,15 @@ def _cached_catalog(*, max_age: float | None = None) -> dict[str, tuple[str, ...
     return cache[1]
 
 
-def _unknown_probe_due() -> bool:
+def _unknown_probe_due(account: Any = _AMBIENT) -> bool:
     """True when the cached snapshot is older than the unknown-model re-probe interval."""
-    cache = _catalog_cache
+    cache = _get_cache(_scope(account))
     if cache is None or len(cache) < 3:
         return False
     return time.monotonic() - cache[2] >= _CATALOG_UNKNOWN_REPROBE_SECONDS
 
 
-def model_efforts(base_model: str, *, refresh: bool = True) -> tuple[str, ...] | None:
+def model_efforts(base_model: str, *, refresh: bool = True, account: Any = _AMBIENT) -> tuple[str, ...] | None:
     """Efforts agy accepts for `base_model`; () means bare name, None means unknown.
 
     Order: a fresh `agy models` result, then the built-in table, then (when
@@ -265,13 +344,14 @@ def model_efforts(base_model: str, *, refresh: bool = True) -> tuple[str, ...] |
     fresh, a model it does not list is not looked up again until the cache
     expires, so an unknown name costs no process spawn per request.
     """
-    cached = _cached_catalog()
+    scope = _scope(account)
+    cached = _cached_catalog(account=scope)
     if cached is not None and base_model in cached:
         return cached[base_model]
     if base_model in _KNOWN_EFFORTS:
         return _KNOWN_EFFORTS[base_model]
     if refresh and cached is None:
-        return load_catalog(only_if_stale=True).get(base_model)
+        return load_catalog(only_if_stale=True, account=scope).get(base_model)
     return None
 
 
@@ -349,6 +429,7 @@ def resolve_model_alias(
 def resolve_model_and_effort(
     model: str | None,
     reasoning_effort: str | None = None,
+    account: Any = _AMBIENT,
 ) -> tuple[str, str | None]:
     """Map user/hermes model request to concrete CLI model ID and effort level.
 
@@ -356,21 +437,22 @@ def resolve_model_and_effort(
     by bare name; the client then omits --effort.
     """
     raw_model = str(model or "gemini-3.8-flash").strip()
-    catalog = _cached_catalog()
+    scope = _scope(account)
+    catalog = _cached_catalog(account=scope)
     if catalog is None:
-        catalog = load_catalog(only_if_stale=True)
+        catalog = load_catalog(only_if_stale=True, account=scope)
 
     m = resolve_model_alias(raw_model, catalog)
 
     base_model, suffix_effort = split_effort_suffix(m)
-    supported = model_efforts(base_model, refresh=False)
-    if supported is None and _unknown_probe_due():
+    supported = model_efforts(base_model, refresh=False, account=scope)
+    if supported is None and _unknown_probe_due(scope):
         # The warm snapshot predates this model: agy may have added the family.
-        load_catalog(only_if_stale=True, max_age=_CATALOG_UNKNOWN_REPROBE_SECONDS)
+        load_catalog(only_if_stale=True, max_age=_CATALOG_UNKNOWN_REPROBE_SECONDS, account=scope)
         base_model, suffix_effort = split_effort_suffix(
-            resolve_model_alias(raw_model, _cached_catalog())
+            resolve_model_alias(raw_model, _cached_catalog(account=scope))
         )
-        supported = model_efforts(base_model, refresh=False)
+        supported = model_efforts(base_model, refresh=False, account=scope)
     if supported is None:
         supported = _heuristic_efforts(base_model, suffix_effort is not None)
     if not supported:
