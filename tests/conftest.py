@@ -79,6 +79,12 @@ _FAKE_AGY = textwrap.dedent(
             else:
                 print("Authentication required.", file=sys.stderr)
                 sys.exit(1)
+        if args[1:2] == ["/usage"] and os.environ.get("FAKE_AGY_USAGE_GROUPS"):
+            # {{label: groups}} as JSON: each account gets its own quota groups (test data, not a secret).
+            who = (token_text() or "x").strip().split()[0]
+            groups = json.loads(os.environ["FAKE_AGY_USAGE_GROUPS"]).get(who, [])
+            print(json.dumps({{"status": "SUCCESS", "command": {{"name": "usage", "data": {{"groups": groups}}}}}}))
+            sys.exit(0)
         if args[1:2] == ["/usage"]:
             who = (token_text() or "x").strip().split()[0]
             print(json.dumps({{

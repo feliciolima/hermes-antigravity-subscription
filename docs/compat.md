@@ -54,6 +54,10 @@ Reported by the operator unless marked "checked here".
 
 Per-account model rows (`<model>@<label>`) rely on core leaving the id untouched (`parse_model_switch_args`, `normalize_model_for_provider`, `validate_requested_model`, `switch_model`, `persist_model_selection`; `tests/test_model_rows_core_contract.py` runs them) and on the desktop's family collapse (`apps/desktop/src/store/model-visibility.ts`: `X-fast` folds into `X`, `X-<8 digits>` is dropped when `X` exists), which is why such labels get no rows. Re-run those tests and look at the picker after every Hermes or desktop update.
 
+## Shape of `agy -p "/usage"` (read on 2026-11-29, agy 1.5.20, three accounts)
+
+`command.data.groups` is a list with one entry per quota group, each with its own buckets and ids: `Gemini Models` (`gemini-weekly`, `gemini-5h`) and `Claude and GPT models` (`3p-weekly`, `3p-5h`), each bucket with `remaining_fraction` and `reset_time`. The groups are independent: one account had `gemini-weekly` at 0 (and no `gemini-5h` bucket) while both `3p` buckets were 1, and a Gemini model on it answered "Individual quota reached". A group nobody has used reports `reset_time` `1970-01-01T00:00:00Z`. The picker's "Limited" state depends on this (`usage._account_scoped_groups`); re-read the shape after an agy update.
+
 ## When agy updates or something breaks
 
 1. **Detect.** Compare `agy --version` with the table. Check `~/.gemini/antigravity-cli/log/` and the Hermes log.

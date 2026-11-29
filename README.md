@@ -387,6 +387,7 @@ The plugin never reads token contents, never copies a token, stores no e-mail ad
 
 - The migration changes only the `access_token` of rows whose source is `manual:antigravity-account`; ids, labels, priorities, order, extras, the selection marker and every other row stay exactly as stored. It runs under core's auth-store lock from the read to the end of any rollback, so a `hermes auth remove` or `hermes auth priority` that happens at the same moment waits and is applied on top of it, never undone by it. It is idempotent (nothing is rewritten when nothing is stale), and it fails closed: on any error the previous rows are left or put back and a `placeholder_migration_failed` error is raised, while requests keep being served. It runs on the first request, `hermes auth status`, `hermes auth add` or `/antigravity` after the update. A profile that only reads the global root's rows does not copy them into its own store; the home that owns them migrates them.
 - Core asks the plugin for quota once per pool row, with that row's token, and the token names the account: the plugin answers for that account only (never another one, and nothing for an unknown or signed-out label). That costs one read-only `agy` usage query per account, throttled by core and cached for 60 s per account. `/usage` for the default account is labelled as before.
+- **"Limited" means the whole login is out.** agy's `/usage` lists independent quota groups (Gemini; Claude and GPT), each with its own 5h and weekly windows. The plugin marks a group's windows `model`-scoped, so core shows the account as limited ("Limited until <date>") only when every group is exhausted, and then until the group that reopens first (the login is usable again when the first group is). An account with one exhausted group keeps its tightest window in the picker ("Gemini (Weekly): 0% left"); no window is ever dropped, and `/usage` and `hermes auth status` list every window of every group as before. The desktop's account tooltip shows only the tightest window per account (`provider-status-chip.tsx`, `entry.windows[0]`); that is the desktop's design, not the plugin's.
 
 **One model row per account: click to switch.** With two or more registered accounts the model picker lists, after the usual rows, one block per signed-in account, each from that account's own `agy models`, as `<agy model id>@<label>` (the desktop shows `Gemini 3.8 Flash@Felicioht2`):
 
@@ -417,7 +418,7 @@ gemini-3.8-flash@second     account "second"
 
 **Open chats.** The account is resolved per request (see "One model row per account"): after `/antigravity use b`, a chat on a model name without `@` uses `b` from its next message (its history is then sent to that Google account), and a chat on `<model>@<label>` keeps `<label>`. The command says so.
 
-Install the companion next to the provider plugin (it needs `1.0.35+multi.2` or later; `multi.3` adds the per-account model rows):
+Install the companion next to the provider plugin (it needs `1.0.35+multi.2` or later; `multi.3` adds the per-account model rows, `multi.4` the quota-group rule for "Limited"):
 
 ```bash
 cp -r companion ~/.hermes/plugins/antigravity-accounts     # from a clone of this repository
