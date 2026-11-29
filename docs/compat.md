@@ -36,6 +36,15 @@ The account design (file token storage forced by `SSH_CONNECTION`, no D-Bus, tok
 | Custom agent gate by `agy` version | `custom_agent.py` | Agent rejected, falls back to agy's default agent |
 | Sign-in prompt text and its 60 s wait | `account_auth.py` | `hermes auth add` times out |
 
+## Observed on floki during acceptance (2026-11-29, installed fork `6455a43`, three real accounts)
+
+Reported by the operator unless marked "checked here".
+
+- **agy updated itself before the plugin was installed.** 1.5.19 (sha256 starts `1030610322de1107`) became **1.5.20** (sha256 starts `f4fd2a6b777d25a1`, binary mtime 08:42 on 2026-11-29); the plugin was installed at 09:28. Checked here: the binary on the host still reports `1.5.20` with that sha256 prefix. Nothing in the plugin can have caused it (its own agy children set `AGY_CLI_DISABLE_AUTO_UPDATE=true`, and the install came later), so the update came from an agy started some other way (UNVERIFIED which). Treat 1.5.20 as the version under test; the table above gets a row only when the acceptance run passes.
+- **Permissions.** Each account directory is `0700`. Inside it the `.gemini` subdirectories are `0755` and the token file is `0600`. agy creates those subdirectories, not the plugin; the `0700` account directory is what keeps them private.
+- **Quota right after a sign-in.** The first `hermes auth status` of a fresh account showed "quota unavailable" once and real values on the next run. The cause was not investigated (UNVERIFIED; a cold first `/usage` call is one candidate). `status` makes one attempt per account and does not retry: run it again before suspecting the account.
+- **Unknown model ids.** `hermes -z ... --provider antigravity-subscription-directsdk` without `-m` inherited the configured default model `gpt-6.2-sol`; agy got `--model gpt-6.2-sol`, every write to the worker ended in `BrokenPipeError`, and the CLI waited for its 180 s timeout. What real agy does with an unknown model id after a valid login is **not verified**: checked here with a throwaway HOME and no login, agy exits 1 with "authentication required" for a good and a bad model alike, so the auth check comes first and hides model validation. The plugin therefore no longer asks agy: a model id that is not in the account's `agy models` list (or the built-in table, or, when that list is unavailable, a `gemini-`/`claude-` family name) fails at once with `Unknown model "<id>" for Antigravity account "<label>"`, which Hermes classifies as a permanent model-not-found error. A worker that ends before reading the prompt twice in a row now fails with its exit code and agy's own stderr instead of a raw `BrokenPipeError`.
+
 ## When agy updates or something breaks
 
 1. **Detect.** Compare `agy --version` with the table. Check `~/.gemini/antigravity-cli/log/` and the Hermes log.

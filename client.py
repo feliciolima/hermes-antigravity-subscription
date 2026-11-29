@@ -594,6 +594,23 @@ class AntigravityClient:
         # silent abandoned turn and a silent busy one.
         self._worker_cpu_at_activity: dict[subprocess.Popen, float] = {}
 
+    @staticmethod
+    def _worker_exited_early(proc: subprocess.Popen, model: str) -> RuntimeError:
+        """The error for a worker that ended before it read the prompt, with agy's own stderr."""
+        code = proc.poll()
+        if code is None:
+            with contextlib.suppress(Exception):
+                code = proc.wait(timeout=2)
+        drainer = getattr(proc, "_stderr_drainer", None)
+        tail = ""
+        if drainer is not None:
+            with contextlib.suppress(Exception):
+                tail = drainer.get_tail().strip()[-600:]
+        return RuntimeError(
+            f"Antigravity worker for model {model} exited before reading the prompt (exit code {code})"
+            + (f": {tail}" if tail else ".")
+        )
+
     def _setup_home(self) -> tuple[Path, Path]:
         """The client's isolated HOME, holding only the bound account's token in account mode."""
         if self._token_dir is None:
@@ -1417,8 +1434,14 @@ class AntigravityClient:
                     prompt_payload, followup_segments = segments[0], segments[1:]
                     event_msg = {"event": "user", "message": {"content": prompt_payload}}
                     self._raise_if_cancelled()
-                    proc.stdin.write(json.dumps(event_msg) + "\n")
-                    proc.stdin.flush()
+                    try:
+                        proc.stdin.write(json.dumps(event_msg) + "\n")
+                        proc.stdin.flush()
+                    except (BrokenPipeError, OSError) as exc:
+                        # Two fresh workers in a row ended before reading the prompt: not transient.
+                        # A raw BrokenPipeError reads as a dropped connection to Hermes, which retries it.
+                        self._raise_if_cancelled()
+                        raise self._worker_exited_early(proc, resolved_model) from exc
 
                 with self._lock:
                     worker_usage_baseline = self._worker_usage_baseline
