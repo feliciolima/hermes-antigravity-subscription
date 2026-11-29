@@ -125,6 +125,20 @@ def _no_window() -> dict[str, Any]:
     return {"creationflags": _CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 
+def _no_tty() -> dict[str, Any]:
+    """Popen kwargs for a non-interactive agy probe: no stdin from, and no controlling tty of, the caller.
+
+    agy asks the terminal what it is (a Secondary Device Attributes query); when it inherits a real
+    tty the answer lands in the user's shell input. stdin goes to /dev/null and, on POSIX, the child
+    starts its own session so it has no controlling terminal to open. Only the interactive sign-in
+    (``hermes auth add``) leaves these out.
+    """
+    kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL}
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    return kwargs
+
+
 def _own_process_group() -> dict[str, Any]:
     """Popen kwargs for background processes in a group we can kill cleanly.
 

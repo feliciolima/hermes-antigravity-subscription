@@ -33,6 +33,7 @@ _FAKE_AGY = textwrap.dedent(
                 "SSH_CONNECTION": os.environ.get("SSH_CONNECTION"),
                 "DBUS": os.environ.get("DBUS_SESSION_BUS_ADDRESS"),
                 "AUTO_UPDATE_OFF": os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE"),
+                "STDIN_TTY": os.isatty(0),
             }}) + "\\n")
 
     def token_text():

@@ -8,6 +8,17 @@ The plugin depends on undocumented `agy` behaviour. Record the known-good combin
 | :--- | :--- | :--- | :--- | :--- |
 | 2026-11-28 | 1.5.19 | v0.23.4 (2026.9.24) | `feat/multi-account` (unit tests only) | Phase 1 read-only investigation and the hermetic test suite. **No real sign-in and no live request has been run.** Acceptance on the VPS (owner present for the sign-ins) is pending; this row is not yet a known-good record. |
 
+## Observed on floki (2026-11-29, real sign-in of two accounts)
+
+First real run of the installed fork (plugin `1.0.35+multi.1`, Hermes user `hermes`, a real terminal). Observations reported by the owner; nothing here was reproduced by the test suite, which uses a fake agy.
+
+- **Token file name:** `antigravity-oauth-token`, in `<account home>/.gemini/antigravity-cli/`, mode `0600`. The code and the first test fixtures assumed `jetski-standalone-oauth-token` (the name agy 1.2 introduced). Nothing broke: `process._TOKEN_FILENAMES` lists both names, `accounts.token_path()` and `resolve_real_token_path()` scan that tuple, and `hermes auth status` found the account through the second name. Why agy 1.5.19 writes the older name in this mode is not known (UNVERIFIED: it may depend on the storage backend that file storage selects). Tests: `test_both_token_file_names_sign_an_account_in`, `test_when_both_names_exist_the_jetski_one_wins`. If a future agy uses a third name, `hermes auth add` fails and lists the file names it found.
+- **Directories:** the account directories are mode `0700`.
+- **Storage switch confirmed:** the agy log line `Using file-based token storage because SSH session detected` (`composite_token_storage.go:135`) appears for the account spawns, so `SSH_CONNECTION` does select file storage.
+- **Host login untouched:** no token appeared in the host `~/.gemini`.
+- **agy version:** take it from `agy --version` on the host and put it in the table below when the acceptance run is recorded. This record does not state a version because it was not captured with the report.
+- **Terminal bug found and fixed:** `hermes auth status` printed `^[[>1;4000;49c` before each account row and left `1;4000;49c` in the shell input. That is a terminal Secondary Device Attributes reply: the `/usage` probe run for each account inherited the terminal's stdin, agy queried the terminal and the answer went to the shell. With `< /dev/null` the output was clean. Fix: every non-interactive agy spawn (usage, models, version probes) gets `stdin=DEVNULL` and its own session; `scripts/smoke.sh` redirects stdin from `/dev/null`. Only the sign-in in `hermes auth add` keeps the terminal, because it prompts. Tests in `tests/test_probe_stdin.py` use a real pty.
+
 ## Platforms
 
 The account design (file token storage forced by `SSH_CONNECTION`, no D-Bus, token under `<account home>/.gemini/antigravity-cli/`) was observed on Linux with agy 1.5.19 only. On macOS and Windows agy keeps its session in the system keychain or Credential Manager unless it is told otherwise; whether `SSH_CONNECTION` forces file storage there is not verified. Treat multiple accounts as Linux-only until it is.

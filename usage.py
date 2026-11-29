@@ -41,11 +41,11 @@ else:
 try:
     from . import accounts as _accounts
     from .client import _force_rmtree
-    from .process import _no_window, build_child_env, resolve_agy_command, setup_isolated_home
+    from .process import _no_tty, _no_window, build_child_env, resolve_agy_command, setup_isolated_home
 except ImportError:
     import accounts as _accounts
     from client import _force_rmtree
-    from process import _no_window, build_child_env, resolve_agy_command, setup_isolated_home
+    from process import _no_tty, _no_window, build_child_env, resolve_agy_command, setup_isolated_home
 
 logger = logging.getLogger(__name__)
 
@@ -318,6 +318,7 @@ def _query_agy_usage(timeout: float = 8.0, account: Any = None) -> SubscriptionU
             capture_output=True,
             text=True,
             timeout=timeout,
+            **_no_tty(),
             **_no_window(),
         )
         if res.returncode != 0:

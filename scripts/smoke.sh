@@ -44,7 +44,7 @@ fail() { echo "FAIL  $1" >&2; exit 1; }
 ok() { echo "ok    $1"; }
 
 # 1. agy --version (no account state needed)
-ver="$("$AGY" --version 2>/dev/null | head -n 1)" || true
+ver="$("$AGY" --version </dev/null 2>/dev/null | head -n 1)" || true
 [ -n "$ver" ] || fail "agy --version printed nothing ($AGY)"
 ok "agy --version: $ver"
 
@@ -61,7 +61,7 @@ mkdir -p "$TMP/home/.gemini/antigravity-cli"
 ln -s "$token" "$TMP/home/.gemini/antigravity-cli/$(basename "$token")"
 agy_run() {
   env -u DBUS_SESSION_BUS_ADDRESS HOME="$TMP/home" SSH_CONNECTION="127.0.0.1 0 127.0.0.1 22" \
-    AGY_CLI_DISABLE_AUTO_UPDATE=true "$AGY" "$@"
+    AGY_CLI_DISABLE_AUTO_UPDATE=true "$AGY" "$@" </dev/null  # never the terminal's stdin
 }
 
 # 3. models

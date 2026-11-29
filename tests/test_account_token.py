@@ -137,3 +137,26 @@ def test_sync_isolated_token_follows_the_account_token(two_logins):
     iso = acct_env.tmp / "iso"
     assert process.sync_isolated_token(iso, config_dir=acct_cfg) is True
     assert (iso / ".gemini" / "antigravity-cli" / acct_token.name).resolve() == acct_token.resolve()
+
+
+def test_both_token_file_names_sign_an_account_in(acct_env):
+    """A real sign-in on agy 1.5.19 wrote `antigravity-oauth-token`; the older code assumed `jetski-...`."""
+    import accounts
+
+    for label, name in (("legacy", "antigravity-oauth-token"), ("jetski", "jetski-standalone-oauth-token")):
+        account = accounts.Account(label)
+        assert not accounts.has_token(account)
+        path = plant_token(account.config_dir, label, name=name)
+        assert accounts.token_path(account) == path
+        assert accounts.has_token(account)
+        assert process.resolve_real_token_path(config_dir=account.config_dir) == path
+        assert accounts.require_signed_in(account) is account
+
+
+def test_when_both_names_exist_the_jetski_one_wins(acct_env):
+    import accounts
+
+    account = accounts.Account("both")
+    plant_token(account.config_dir, "old", name="antigravity-oauth-token")
+    new = plant_token(account.config_dir, "new", name="jetski-standalone-oauth-token")
+    assert accounts.token_path(account) == new

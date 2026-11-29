@@ -224,9 +224,9 @@ def parse_catalog(text: str) -> dict[str, tuple[str, ...]]:
 def _run_models_probe(scope: Any, timeout: float):
     """Run `agy models`. In account mode it runs in an isolated HOME holding only that account's token."""
     try:
-        from .process import _no_window, build_child_env, resolve_agy_command, setup_isolated_home
+        from .process import _no_tty, _no_window, build_child_env, resolve_agy_command, setup_isolated_home
     except ImportError:
-        from process import _no_window, build_child_env, resolve_agy_command, setup_isolated_home
+        from process import _no_tty, _no_window, build_child_env, resolve_agy_command, setup_isolated_home
 
     if scope is None:
         return subprocess.run(
@@ -234,6 +234,7 @@ def _run_models_probe(scope: Any, timeout: float):
             capture_output=True,
             text=True,
             timeout=timeout,
+            **_no_tty(),
             **_no_window(),
         )
     if not _accounts.has_token(scope):
@@ -248,6 +249,7 @@ def _run_models_probe(scope: Any, timeout: float):
             capture_output=True,
             text=True,
             timeout=timeout,
+            **_no_tty(),
             **_no_window(),
         )
     finally:

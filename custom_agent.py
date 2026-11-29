@@ -38,9 +38,9 @@ import threading
 from pathlib import Path
 
 try:
-    from .process import _no_window
+    from .process import _no_tty, _no_window
 except ImportError:
-    from process import _no_window
+    from process import _no_tty, _no_window
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +107,7 @@ def agy_version(command: str, env: dict[str, str] | None = None) -> tuple[int, .
             text=True,
             timeout=5,
             env=env,
+            **_no_tty(),
             **_no_window(),
         )
         match = re.search(r"(\d+)\.(\d+)\.(\d+)", str(res.stdout))
