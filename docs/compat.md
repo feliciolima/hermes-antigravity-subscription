@@ -52,6 +52,8 @@ Reported by the operator unless marked "checked here".
 | v0.23.4 | Phase 1 and the first acceptance. |
 | v0.23.5 (`a428f5344f`) | The whole suite runs against it with no failures (797 passed before the picker work; the count with it is in the pull request). The picker work reads these core paths, so re-check them after a core update: `agent/account_usage_cache.py` (`_identity_id_for`, `remember_account_usage`), `agent/account_usage.py` (`fetch_account_usage`, the plugin hook call), `hermes_cli/inventory.py` (`_pool_usage_accounts`), `hermes_cli/auth.py` (`write_credential_pool`), `agent/credential_pool_admin.py` (`move_entry`) and `agent/client_lifecycle.py` (the request-client slot). `tests/test_placeholder_migration.py` and `tests/test_account_usage_rows.py` run them. |
 
+Per-account model rows (`<model>@<label>`) rely on core leaving the id untouched (`parse_model_switch_args`, `normalize_model_for_provider`, `validate_requested_model`, `switch_model`, `persist_model_selection`; `tests/test_model_rows_core_contract.py` runs them) and on the desktop's family collapse (`apps/desktop/src/store/model-visibility.ts`: `X-fast` folds into `X`, `X-<8 digits>` is dropped when `X` exists), which is why such labels get no rows. Re-run those tests and look at the picker after every Hermes or desktop update.
+
 ## When agy updates or something breaks
 
 1. **Detect.** Compare `agy --version` with the table. Check `~/.gemini/antigravity-cli/log/` and the Hermes log.

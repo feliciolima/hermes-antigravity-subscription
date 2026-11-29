@@ -67,7 +67,7 @@ def test_the_command_forwards_to_the_provider_plugin(acct_env):
     ctx = FakeContext()
     _load_companion().register(ctx)
     handler = ctx.commands["antigravity"]["handler"]
-    assert "active" in handler("list")
+    assert "default" in handler("list")
     assert handler("use b").startswith("Now serving b")
     assert accounts.resolve_selected().label == "b"
     assert handler("use ghost").startswith("Error")

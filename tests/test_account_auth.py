@@ -75,7 +75,7 @@ def test_add_signs_in_inside_the_account_home_and_registers_it(acct_env, monkeyp
     assert call["SSH_CONNECTION"] and call["DBUS"] is None and call["AUTO_UPDATE_OFF"] == "true"
     assert accounts.has_token(accounts.Account("alpha"))
     out = capsys.readouterr().out
-    assert "alpha" in out and "active" in out.lower()  # first account: it says it is now active
+    assert "alpha" in out and "default" in out.lower()  # first account: it says it is now the default
     assert "fake-token-body" not in out
 
 
@@ -134,8 +134,8 @@ def test_status_lists_accounts_active_marker_token_and_quota(acct_env, capsys):
     assert account_auth.auth_handler("status", _args()) is True
     out = capsys.readouterr().out
     lines = {ln.split()[0]: ln for ln in out.splitlines() if ln.split() and ln.split()[0] in ("alpha", "beta")}
-    assert "active" in lines["alpha"] and "signed in" in lines["alpha"] and "50%" in lines["alpha"]
-    assert "active" not in lines["beta"] and "not signed in" in lines["beta"]
+    assert "default" in lines["alpha"] and "signed in" in lines["alpha"] and "50%" in lines["alpha"]
+    assert "default" not in lines["beta"] and "not signed in" in lines["beta"]
     assert "fake-token-body" not in out and str(acct_env.home) not in out
 
 

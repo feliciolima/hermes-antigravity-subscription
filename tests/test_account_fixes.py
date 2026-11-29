@@ -101,12 +101,18 @@ def test_removing_the_active_account_does_not_serve_the_next_one(acct_env):
     assert "b" in text and f"hermes auth refresh {PROVIDER}" in text and "ANTIGRAVITY_ACCOUNT" in text
 
 
-def test_a_client_is_not_created_while_a_selection_is_required(acct_env):
+def test_a_request_is_refused_while_a_selection_is_required(acct_env):
+    """The account is resolved per request: a client can be created, but a bare id is not served."""
     _add("a", "b")
     plant_token(accounts.account_config_dir("b"), "b")
     _remove("a")
-    with pytest.raises(accounts.SelectionRequired):
-        client_mod.AntigravityClient()
+    client = client_mod.AntigravityClient()
+    try:
+        with pytest.raises(accounts.SelectionRequired):
+            client.chat.completions.create(model="b-flash", messages=[{"role": "user", "content": "hi"}])
+        assert [c for c in acct_env.agy_calls() if "--model" in c["argv"]] == []
+    finally:
+        client.close()
 
 
 def test_explicit_selection_by_refresh_serves_that_account(acct_env, capsys):
@@ -249,7 +255,7 @@ def test_status_says_a_selection_is_required_and_marks_nobody(acct_env, capsys):
     out = capsys.readouterr().out
     assert "selection" in out.lower() and f"hermes auth refresh {PROVIDER}" in out
     row = next(ln for ln in out.splitlines() if ln.split() and ln.split()[0] == "b")
-    assert "active" not in row
+    assert "default" not in row
 
 
 # --- L1: the active marker is what is served -----------------------------------------------
@@ -278,7 +284,7 @@ def test_a_foreign_row_at_priority_zero_means_nothing_is_active_or_served(acct_e
     account_auth.auth_handler("status", _args())
     out = capsys.readouterr().out
     row = next(ln for ln in out.splitlines() if ln.split() and ln.split()[0] == "a")
-    assert "active" not in row and "not an Antigravity account" in out
+    assert "default" not in row and "not an Antigravity account" in out
 
 
 def test_a_foreign_row_behind_the_accounts_changes_nothing(acct_env):
@@ -385,8 +391,12 @@ def test_removing_the_last_account_requires_a_selection_not_upstream(acct_env):
     assert accounts.list_accounts() == []
     with pytest.raises(accounts.SelectionRequired, match=f"hermes auth refresh {PROVIDER}"):
         accounts.resolve_selected()
-    with pytest.raises(accounts.SelectionRequired):
-        client_mod.AntigravityClient()
+    client = client_mod.AntigravityClient()
+    try:
+        with pytest.raises(accounts.SelectionRequired):
+            client.chat.completions.create(model="gemini-3.8-flash", messages=[{"role": "user", "content": "hi"}])
+    finally:
+        client.close()
 
 
 def test_bare_refresh_returns_to_single_account_mode_when_no_account_is_left(acct_env, capsys):
