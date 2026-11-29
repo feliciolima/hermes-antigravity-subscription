@@ -15,6 +15,8 @@ This repository implements the `antigravity-subscription-directsdk` provider plu
 - [`custom_agent.py`](custom_agent.py): Defines the Markdown agent `agy` is spawned as (`excludeDefaultComponents: true`, `read_file` only), gates it on the verified `agy` version, and drops it for the rest of the process when `agy` rejects it.
 - [`process.py`](process.py): Detects the `agy` binary, reads OS keyring tokens (Linux, macOS, Windows), creates isolated HOME symlinks, terminates process trees, and spawns console-subsystem children with `CREATE_NO_WINDOW` on Windows.
 - [`stream.py`](stream.py): Parses streaming JSON events from `agy`, emits token chunks, detects native tool abort signals, tracks per-turn usage deltas, and reports why a turn ended without a `result` event (`stream deadline` or `stdout closed`, elapsed time, age of the last stdout line).
+- [`accounts.py`](accounts.py): Multiple accounts on the Hermes credential pool. Label validation, account homes (`~/.agy-accounts/<label>/`, derived from the label only), selection (`ANTIGRAVITY_CONFIG_DIR`, `ANTIGRAVITY_ACCOUNT`, pool priority 0 if the user chose it: the per-Hermes-home `antigravity-selected.json` marker, `SelectionRequired` after any removal), typed `AccountError`s, `register_account`. Fail closed: a selected account is served by its own token or not at all.
+- [`account_auth.py`](account_auth.py): The provider's `auth_handler` for `hermes auth add|status|logout|refresh`. Sign-in is agy's own; success is the token file, never the exit code.
 - [`plugin.yaml`](plugin.yaml): Plugin manifest for Hermes Agent and the catalog registry.
 
 ---
@@ -25,6 +27,9 @@ This repository implements the `antigravity-subscription-directsdk` provider plu
   ```bash
   PYTHONPATH=/usr/local/lib/hermes-agent:. pytest
   ```
+  On the VPS Hermes is at `/home/hermes/.hermes/hermes-agent` and the Hermes venv's Python must run pytest.
+  The multi-account tests (`tests/test_account*.py`, `tests/test_pool_gate.py`, `tests/test_smoke_script.py`) are hermetic: a fake `agy`, a fake HOME and a fake Hermes home from `tests/conftest.py`. Two older tests are not: `test_base_model_and_effort_resolution` and `test_an_unrelated_request_drops_the_note` resolve and spawn the host's real `agy`.
+- **Multiple accounts**: a selected account must never be served by another account, the host default login, `/root` or the keyring. Keep every account-specific path behind `accounts.py` and `process.py`'s `config_dir` argument, and bind the account when the client is created.
   The suite is hermetic. `conftest.py` isolates `$HERMES_HOME` (so provider
   discovery cannot re-register a copy of the plugin installed there) and
   re-registers the source tree's profile before every test (the repository root

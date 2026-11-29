@@ -128,7 +128,7 @@ def agent_path(isolated_home: Path | str) -> Path:
     return Path(isolated_home) / ".gemini" / "config" / "agents" / AGENT_NAME / "agent.md"
 
 
-def custom_agent_args(command: str, isolated_home: Path | str) -> list[str]:
+def custom_agent_args(command: str, isolated_home: Path | str, account_mode: bool = False) -> list[str]:
     """``--agent`` arguments for an agy spawn, or ``[]`` to run agy's default agent.
 
     Writes the definition under the isolated HOME on the way, so a spawn never
@@ -141,7 +141,7 @@ def custom_agent_args(command: str, isolated_home: Path | str) -> list[str]:
         from .process import build_child_env
     except ImportError:
         from process import build_child_env
-    version = agy_version(command, env=build_child_env(isolated_home))
+    version = agy_version(command, env=build_child_env(isolated_home, account_mode=account_mode))
     if version is None or version < MIN_AGY_VERSION:
         logger.debug(
             "Antigravity %s is older than %s or its version is unreadable; running agy's default agent.",

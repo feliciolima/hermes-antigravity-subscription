@@ -30,6 +30,7 @@ with contextlib.suppress(Exception):
     import agent.acp_openai_bridge  # noqa: E402,F401
 
 try:
+    from . import accounts as _accounts
     from .models import (
         _FALLBACK_MODELS,
         _MODEL_ALIASES,
@@ -76,6 +77,7 @@ try:
     from .stream import AntigravityStream, NativeToolProtocolError, collect_stream_completion
     from .debug import dump_prompt_debug
 except ImportError:
+    import accounts as _accounts
     from models import (
         _FALLBACK_MODELS,
         _MODEL_ALIASES,
@@ -460,6 +462,11 @@ class AntigravityClient:
     HERMES_SKIP_TRANSPORT_WRAP = True
     HERMES_SKIP_ASYNC_WRAP = True
 
+    # Class-level defaults: an instance built without __init__ (several suites do this)
+    # is a single-account client. __init__ overwrites both when an account is selected.
+    _account = None
+    _token_dir = None
+
     def __init__(
         self,
         *,
@@ -470,6 +477,14 @@ class AntigravityClient:
         cwd: str | None = None,
         **_: Any,
     ):
+        # The account is resolved ONCE, here, before anything is created, and kept for the
+        # life of the client: a later switch (priority change, ANTIGRAVITY_ACCOUNT) only
+        # affects clients created afterwards. None means upstream single-account behaviour.
+        # A selection that cannot be used raises a typed AccountError.
+        self._account = _accounts.resolve_selected()
+        self._token_dir = self._account.config_dir if self._account is not None else None
+        if self._account is not None:
+            logger.info("Antigravity client bound to account %s", self._account.label)
         self.api_key = api_key or "antigravity-directsdk"
         self.base_url = base_url or AGY_MARKER_BASE_URL
         self._command = command or resolve_agy_command()
@@ -482,7 +497,7 @@ class AntigravityClient:
             self._cwd = self._temp_dir.name
 
         # Isolate agy state and session index from the user's real ~/.gemini/antigravity-cli
-        self._isolated_home, self._isolated_gemini_dir = setup_isolated_home(self._cwd)
+        self._isolated_home, self._isolated_gemini_dir = self._setup_home()
 
         # A Hermes process that died without close() leaves its agy worker
         # orphaned, holding a conversation open on the shared account (the
@@ -579,16 +594,26 @@ class AntigravityClient:
         # silent abandoned turn and a silent busy one.
         self._worker_cpu_at_activity: dict[subprocess.Popen, float] = {}
 
-    @staticmethod
-    def _resolve_real_token_path() -> Path | None:
-        return resolve_real_token_path()
+    def _setup_home(self) -> tuple[Path, Path]:
+        """The client's isolated HOME, holding only the bound account's token in account mode."""
+        if self._token_dir is None:
+            return setup_isolated_home(self._cwd)
+        return setup_isolated_home(self._cwd, config_dir=self._token_dir)
+
+    def _sync_token(self) -> None:
+        if self._token_dir is None:
+            sync_isolated_token(self._isolated_home)
+        else:
+            sync_isolated_token(self._isolated_home, config_dir=self._token_dir)
 
     def _resolve_model_and_effort(
         self,
         model: str | None,
         reasoning_effort: str | None = None,
     ) -> tuple[str, str | None]:
-        return resolve_model_and_effort(model, reasoning_effort)
+        if self._account is None:
+            return resolve_model_and_effort(model, reasoning_effort)
+        return resolve_model_and_effort(model, reasoning_effort, account=self._account)
 
     def _agent_args(self) -> list[str]:
         args: list[str] = []
@@ -597,14 +622,19 @@ class AntigravityClient:
             # Asked at every spawn, not once: a rejected agent is dropped for
             # the rest of the process, and the retry must already spawn
             # without it.
-            args = custom_agent_args(self._command, self._isolated_home)
+            if self._account is None:
+                args = custom_agent_args(self._command, self._isolated_home)
+            else:
+                args = custom_agent_args(self._command, self._isolated_home, account_mode=True)
         # The rejection record is process-wide. Only a client that named the
         # agent itself may set it (see AntigravityStream._note_agent_rejection).
         self._custom_agent_named = bool(args)
         return args
 
     def _child_env(self) -> dict[str, str]:
-        return build_child_env(self._isolated_home)
+        if self._account is None:
+            return build_child_env(self._isolated_home)
+        return build_child_env(self._isolated_home, account_mode=True)
 
     @staticmethod
     def _terminate_process(proc: subprocess.Popen) -> None:
@@ -829,7 +859,7 @@ class AntigravityClient:
                 self._cwd,
             )
             self._terminate_worker_locked(keep_conversation=False)
-            self._isolated_home, self._isolated_gemini_dir = setup_isolated_home(self._cwd)
+            self._isolated_home, self._isolated_gemini_dir = self._setup_home()
             self._purge_isolated_conversations()
 
     def _note_native_block(self, messages: list[dict[str, Any]]) -> None:
@@ -1066,7 +1096,7 @@ class AntigravityClient:
             # refreshed last wins. Re-point the isolated token at the real
             # file right before every spawn so a worker never starts from a
             # stale copy ("You are not logged into Antigravity").
-            sync_isolated_token(self._isolated_home)
+            self._sync_token()
 
             cmd_args = [self._command, "--input-format", "stream-json", *self._args, *self._agent_args()]
             if conversation_id:
@@ -1201,7 +1231,7 @@ class AntigravityClient:
         # Stop must also reach concurrent oneshots, not just the worker.
         with self._lock:
             self._raise_if_cancelled()
-            sync_isolated_token(self._isolated_home)
+            self._sync_token()
             proc = subprocess.Popen(
                 cmd_args,
                 stdin=subprocess.PIPE,
@@ -1274,7 +1304,10 @@ class AntigravityClient:
         if self.is_closed:
             raise RuntimeError("AntigravityClient is closed.")
 
-        if not is_authenticated():
+        if self._account is not None:
+            # Fail closed: the bound account's own token, or an error. No other login is consulted.
+            _accounts.require_signed_in(self._account)
+        elif not is_authenticated():
             raise RuntimeError(
                 "Antigravity CLI is not authenticated. Please run 'agy' in your terminal "
                 "to log in with your Google account."
@@ -1429,7 +1462,7 @@ class AntigravityClient:
                         "re-syncing token and retrying once."
                     )
                     auth_retried = True
-                    sync_isolated_token(self._isolated_home)
+                    self._sync_token()
                     with self._lock:
                         self._terminate_worker_locked(keep_conversation=True)
                     # A segmented full send restarts from part 1 in a fresh
