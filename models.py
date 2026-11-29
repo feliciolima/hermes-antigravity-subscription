@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import os
 import logging
 import re
 import shutil
@@ -120,7 +121,14 @@ _CATALOG_FAILURE_TTL_SECONDS = 60.0
 # A model the cached snapshot does not list triggers one re-probe at most this
 # often, so a mistyped name still costs no process spawn per request.
 _CATALOG_UNKNOWN_REPROBE_SECONDS = 60.0
-_catalog_lock = threading.Lock()
+# The picker's refresh reuses a snapshot this fresh, so parallel callers (several windows, a refresh loop)
+# cost one `agy models` per account, not one per caller.
+_PICKER_REUSE_SECONDS = 30.0
+_catalog_lock = threading.Lock()  # the upstream (no account) slot
+# One lock per account: probing one account must not queue behind another's `agy models` (up to 15 s each),
+# or a cold picker open with N accounts would cost the sum of N spawns.
+_account_locks: dict[str, threading.Lock] = {}
+_account_locks_guard = threading.Lock()
 # (expires_at, catalog, probed_at) on the monotonic clock.
 _catalog_cache: tuple[float, dict[str, tuple[str, ...]], float] | None = None
 _catalog_warned_at = float("-inf")
@@ -146,6 +154,13 @@ def _scope(account: Any) -> Any:
             logger.debug("Antigravity account selection unusable; no catalog", exc_info=True)
             return _BLOCKED
     return account
+
+
+def _lock_for(scope: Any) -> threading.Lock:
+    if scope is None:
+        return _catalog_lock
+    with _account_locks_guard:
+        return _account_locks.setdefault(scope.label, threading.Lock())
 
 
 def _get_cache(scope: Any):
@@ -241,6 +256,11 @@ def parse_catalog(text: str) -> dict[str, tuple[str, ...]]:
         if any(lower_line.startswith(prefix) for prefix in _SKIP_LINE_PREFIXES):
             continue
         model_id = line.split()[0]
+        if "@" in model_id:
+            # "@" separates a model from its account in "<model>@<label>" ids: an agy id with one would be
+            # ambiguous there, so it gets no row.
+            logger.warning("Dropping agy model id %r: it contains \"@\"", model_id)
+            continue
         if not re.match(r"^[a-zA-Z0-9_\-\.]+$", model_id):
             continue
         base, effort = split_effort_suffix(model_id)
@@ -318,7 +338,7 @@ def load_catalog(
     if scope is _BLOCKED:
         return {}
 
-    with _catalog_lock:
+    with _lock_for(scope):
         if only_if_stale:
             fresh = _cached_catalog(max_age=max_age, account=scope)
             if fresh is not None:
@@ -347,6 +367,53 @@ def load_catalog(
         kept = previous[1] if previous is not None and previous[1] else {}
         _set_cache(scope, (now + _CATALOG_FAILURE_TTL_SECONDS, kept, now))
         return catalog
+
+
+def account_model_rows(timeout: float = 15.0) -> list[str]:
+    """``<agy model id>@<label>`` rows: one block per signed-in account, from that account's OWN `agy models`.
+
+    Only with two or more registered accounts (one account keeps bare ids; ``m@L`` typed still resolves).
+    Accounts are probed in parallel, each under its own lock and cache. No rows for an account that has no
+    sign-in, whose probe failed with no earlier snapshot, or whose label the desktop would fold
+    (``-fast``, ``-<8 digits>``). With ANTIGRAVITY_CONFIG_DIR set there are none (accounts are ignored);
+    with ANTIGRAVITY_ACCOUNT set only that account's. Never a built-in list under an account's label and
+    never another account's list. An agy id that contains "@" is dropped with a warning.
+    """
+    if os.environ.get("ANTIGRAVITY_CONFIG_DIR", "").strip():
+        return []
+    try:
+        registered = _accounts.list_accounts()
+    except _accounts.AccountError:
+        return []
+    if len(registered) < 2:
+        return []
+    override = os.environ.get("ANTIGRAVITY_ACCOUNT", "").strip()
+    candidates = [
+        a
+        for a in registered
+        if (not override or a.label == override) and _accounts.is_row_safe(a.label) and _accounts.has_token(a)
+    ]
+    if not candidates:
+        return []
+    from concurrent.futures import ThreadPoolExecutor
+
+    def probe(account: Any) -> dict[str, tuple[str, ...]]:
+        try:
+            return load_catalog(timeout=timeout, only_if_stale=True, max_age=_PICKER_REUSE_SECONDS, account=account)
+        except Exception:  # one account's failure must not hide the others
+            logger.debug("Antigravity catalog probe for account %s failed", account.label, exc_info=True)
+            return {}
+
+    with ThreadPoolExecutor(max_workers=len(candidates), thread_name_prefix="agy-models") as pool:
+        catalogs = list(pool.map(probe, candidates))
+    rows: list[str] = []
+    for account, catalog in zip(candidates, catalogs):
+        for base in catalog:  # agy's order
+            if "@" in base:
+                logger.warning("Dropping agy model id %r for account %s: it contains \"@\"", base, account.label)
+                continue
+            rows.append(f"{base}@{account.label}")
+    return rows
 
 
 def _cached_catalog(*, max_age: float | None = None, account: Any = _AMBIENT) -> dict[str, tuple[str, ...]] | None:

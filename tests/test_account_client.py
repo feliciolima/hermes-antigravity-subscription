@@ -162,11 +162,13 @@ def test_a_token_removed_after_creation_fails_the_next_request(acct_env, made):
     assert [x for x in acct_env.agy_calls() if x["argv"][:2] == ["--input-format", "stream-json"]] == []
 
 
-def test_unknown_account_fails_client_creation_with_a_typed_error(acct_env, monkeypatch):
+def test_unknown_account_fails_the_request_with_a_typed_error(acct_env, monkeypatch, made):
     _signed_in("alpha")
     monkeypatch.setenv("ANTIGRAVITY_ACCOUNT", "ghost")
+    c = AntigravityClient()  # creation does not resolve an account any more
+    made.append(c)
     with pytest.raises(accounts.UnknownAccount):
-        AntigravityClient()
+        c.chat.completions.create(model="alpha-flash", messages=[{"role": "user", "content": "hi"}])
     assert acct_env.agy_calls() == []
 
 

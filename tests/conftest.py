@@ -24,6 +24,13 @@ _FAKE_AGY = textwrap.dedent(
 
     home = Path(os.environ.get("HOME", ""))
     gem = home / ".gemini" / "antigravity-cli"
+    def token_text():
+        for name in ("jetski-standalone-oauth-token", "antigravity-oauth-token"):
+            p = gem / name
+            if p.is_file():
+                return p.read_text()
+        return None
+
     log = os.environ.get("FAKE_AGY_LOG")
     if log:
         with open(log, "a", encoding="utf-8") as fh:
@@ -34,14 +41,9 @@ _FAKE_AGY = textwrap.dedent(
                 "DBUS": os.environ.get("DBUS_SESSION_BUS_ADDRESS"),
                 "AUTO_UPDATE_OFF": os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE"),
                 "STDIN_TTY": os.isatty(0),
+                "TOKEN": (token_text() or "").split()[0] if token_text() else None,
+                "T0": __import__("time").time(),
             }}) + "\\n")
-
-    def token_text():
-        for name in ("jetski-standalone-oauth-token", "antigravity-oauth-token"):
-            p = gem / name
-            if p.is_file():
-                return p.read_text()
-        return None
 
     args = sys.argv[1:]
     if args[:1] == ["--version"]:
@@ -53,6 +55,15 @@ _FAKE_AGY = textwrap.dedent(
             print("Authentication required.", file=sys.stderr)
             sys.exit(1)
         # The fake token content names the catalog it serves (test data, not a secret).
+        who = marker.strip().split()[0]
+        if os.environ.get("FAKE_AGY_MODELS_SLEEP"):
+            __import__("time").sleep(float(os.environ["FAKE_AGY_MODELS_SLEEP"]))
+        if who in os.environ.get("FAKE_AGY_MODELS_FAIL_FOR", "").split(","):
+            print("models unavailable", file=sys.stderr)
+            sys.exit(1)
+        for extra in os.environ.get("FAKE_AGY_MODELS_EXTRA", "").split(","):
+            if extra:
+                print(extra)
         print(marker.strip().split()[0] + "-flash-low")
         print(marker.strip().split()[0] + "-flash-medium")
         print(marker.strip().split()[0] + "-flash-high")
@@ -83,6 +94,9 @@ _FAKE_AGY = textwrap.dedent(
         if os.environ.get("FAKE_AGY_STDERR_EXTRA"):
             print(os.environ["FAKE_AGY_STDERR_EXTRA"], file=sys.stderr)
         sys.exit(3)
+    if os.environ.get("FAKE_AGY_LINGER") and "--input-format" in args:
+        sys.stdin.read()  # a worker that stays alive until it is terminated or its stdin closes
+        sys.exit(0)
     if os.environ.get("FAKE_AGY_DIE_AFTER_PROMPT") and "--input-format" in args:
         sys.stdin.readline()  # read the prompt, then fail without a result event
         print(os.environ["FAKE_AGY_DIE_AFTER_PROMPT"], file=sys.stderr)

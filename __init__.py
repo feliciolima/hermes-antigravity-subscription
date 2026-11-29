@@ -18,6 +18,7 @@ try:
         _MODEL_ALIASES,
         _cached_catalog,
         _heuristic_efforts,
+        account_model_rows,
         fallback_rows,
         load_catalog,
         model_efforts,
@@ -32,12 +33,18 @@ except ImportError:
         _MODEL_ALIASES,
         _cached_catalog,
         _heuristic_efforts,
+        account_model_rows,
         fallback_rows,
         load_catalog,
         model_efforts,
         resolve_model_alias,
         split_effort_suffix,
     )
+
+try:
+    from .accounts import strip_account
+except ImportError:
+    from accounts import strip_account
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +111,7 @@ def resolve_context_length(model: str) -> int:
     while full sends are split into parts, and the 75k single-message
     ceiling when splitting is disabled.
     """
+    model = strip_account(model)  # "<model>@<account>": the context window is the model's
     base, _effort = split_effort_suffix(model.strip().lower())
     overrides = _context_length_overrides()
     for name in (model.strip().lower(), base):
@@ -117,6 +125,7 @@ def resolve_context_length(model: str) -> int:
 
 
 def _full_send_splitting_enabled(model: str) -> bool:
+    model = strip_account(model)
     try:
         from .prompt import full_send_segment_budget
     except ImportError:
@@ -146,7 +155,7 @@ class AntigravitySubscriptionDirectSDKProfile(ProviderProfile):
         `agy models`, so they follow what agy accepts per model: Gemini Flash and
         Claude take low/medium/high, Gemini Pro low/high, gpt-oss medium only.
         """
-        name = (model or "").strip()
+        name = strip_account(model).strip()
         catalog = _cached_catalog()
         resolved_name = resolve_model_alias(name, catalog)
         base, suffix_effort = split_effort_suffix(resolved_name)
@@ -195,7 +204,10 @@ class AntigravitySubscriptionDirectSDKProfile(ProviderProfile):
         """
         catalog = load_catalog(timeout=timeout)
         if catalog:
-            return list(catalog)
+            # The default account's rows first (bare ids, what sessions, cron and `default_aux_model` use),
+            # then one block per signed-in account as "<id>@<label>" when two or more are registered. The
+            # blocks reuse the default account's snapshot just taken and probe the other accounts in parallel.
+            return list(catalog) + account_model_rows(timeout)
         return fallback_rows()
 
     def get_model_context_length(self, model: str) -> int | None:
@@ -381,7 +393,7 @@ class _LazyModelCapabilities(dict):
     """
 
     def get(self, model: Any, default: Any = None) -> Any:
-        name = str(model or "").strip()
+        name = strip_account(model).strip()
         if not name:
             return default
         verdict = self._declare(name.lower())

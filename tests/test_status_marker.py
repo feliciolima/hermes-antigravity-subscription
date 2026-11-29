@@ -43,14 +43,14 @@ def _three_accounts():
 def test_without_an_override_the_priority_zero_account_is_marked(acct_env, capsys):
     _three_accounts()
     _, rows = _status(capsys)
-    assert "active" in rows["a"] and "active" not in rows["b"] and "active" not in rows["c"]
+    assert "default" in rows["a"] and "default" not in rows["b"] and "default" not in rows["c"]
 
 
 def test_an_invalid_override_marks_nobody(acct_env, monkeypatch, capsys):
     _three_accounts()
     monkeypatch.setenv("ANTIGRAVITY_ACCOUNT", "nao-existe")
     out, rows = _status(capsys)
-    assert not any("active" in row for row in rows.values())
+    assert not any("default" in row for row in rows.values())
     assert 'ANTIGRAVITY_ACCOUNT="nao-existe" is not registered; requests will fail.' in out
 
 
@@ -58,8 +58,8 @@ def test_a_valid_override_marks_only_the_override(acct_env, monkeypatch, capsys)
     _three_accounts()
     monkeypatch.setenv("ANTIGRAVITY_ACCOUNT", "c")
     _, rows = _status(capsys)
-    assert "active" in rows["c"] and "session override" in rows["c"]
-    assert "active" not in rows["a"] and "active" not in rows["b"]
+    assert "default" in rows["c"] and "session override" in rows["c"]
+    assert "default" not in rows["a"] and "default" not in rows["b"]
 
 
 def test_an_override_is_marked_even_while_a_removal_is_pending(acct_env, monkeypatch, capsys):
@@ -69,14 +69,14 @@ def test_an_override_is_marked_even_while_a_removal_is_pending(acct_env, monkeyp
     ac.auth_remove_command(types.SimpleNamespace(provider=PROVIDER, target="c"))
     monkeypatch.setenv("ANTIGRAVITY_ACCOUNT", "b")
     _, rows = _status(capsys)
-    assert "active" in rows["b"] and "active" not in rows["a"]
+    assert "default" in rows["b"] and "default" not in rows["a"]
 
 
 def test_config_dir_wins_so_nobody_is_marked(acct_env, monkeypatch, capsys):
     _three_accounts()
     monkeypatch.setenv("ANTIGRAVITY_CONFIG_DIR", str(acct_env.tmp / "custom"))
     out, rows = _status(capsys)
-    assert not any("active" in row for row in rows.values())
+    assert not any("default" in row for row in rows.values())
     assert "ANTIGRAVITY_CONFIG_DIR is set" in out
 
 
@@ -89,5 +89,5 @@ def test_the_marker_never_disagrees_with_what_resolution_serves(acct_env, monkey
         except accounts.AccountError:
             served = None
         _, rows = _status(capsys)
-        marked = {label for label, row in rows.items() if "active" in row}
+        marked = {label for label, row in rows.items() if "default" in row}
         assert marked == ({served.label} if served else set())

@@ -113,7 +113,7 @@ def _add(label: Any) -> None:
 
     _, first = accounts.register_account(label)
     if first:
-        print(f'Added Antigravity account "{label}". It is now the active account (the first one).')
+        print(f'Added Antigravity account "{label}". It is now the default account (the first one).')
     else:
         try:
             active = accounts.get_active()
@@ -121,7 +121,7 @@ def _add(label: Any) -> None:
             active = None
         print(
             f'Added Antigravity account "{label}". '
-            f'The active account is still "{active.label if active else "?"}". '
+            f'The default account is still "{active.label if active else "?"}". '
             f"To serve requests from {label}: hermes auth priority {PROVIDER} {label} 0"
         )
 
@@ -178,6 +178,7 @@ def _status() -> None:
         from usage import fetch_subscription_usage
 
     print(f"Antigravity accounts ({PROVIDER}):")
+    print('  "default" is the account that model ids without "@" use; "<model>@<label>" names its own account.')
     if os.environ.get("ANTIGRAVITY_CONFIG_DIR", "").strip():
         print("  Note: ANTIGRAVITY_CONFIG_DIR is set; it wins and registered accounts are ignored.")
     try:
@@ -213,7 +214,7 @@ def _status() -> None:
     for account in listed:
         marks = []
         if active is not None and account.label == active.label:
-            marks.append("active")
+            marks.append("default")
         if override and account.label == override:
             marks.append("session override")
         signed = accounts.has_token(account)
