@@ -179,6 +179,27 @@ def _normalize_effort(effort: str | None) -> str | None:
     return "medium"
 
 
+class UnknownModelError(ValueError):
+    """The requested model id is not one this account (or the default login) can serve.
+
+    Raised before any agy process is started. The wording contains "unknown model", which Hermes'
+    error classifier reads as a permanent model-not-found error, so its retry ladder does not
+    engage (it only retries transient verdicts).
+    """
+
+    code = "unknown_model"
+
+    def __init__(self, model: str, account_label: str | None, available: list[str]) -> None:
+        who = f'Antigravity account "{account_label}"' if account_label else "the default Antigravity login"
+        shown = ", ".join(available[:12]) + (", ..." if len(available) > 12 else "")
+        super().__init__(
+            f'Unknown model "{model}" for {who}: it is not in that login\'s model list'
+            f"{f' ({shown})' if shown else ''}. Pass -m with one of those."
+        )
+        self.model = model
+        self.account_label = account_label
+
+
 def split_effort_suffix(model: str) -> tuple[str, str | None]:
     """Split `gemini-3.8-flash-high` into (`gemini-3.8-flash`, `high`).
 
@@ -454,6 +475,16 @@ def resolve_model_and_effort(
         )
         supported = model_efforts(base_model, refresh=False, account=scope)
     if supported is None:
+        live = _cached_catalog(account=scope) or catalog
+        # A model neither agy's list nor the built-in table knows would only make agy exit and the
+        # first write to it fail. With a live list that settles it; without one (agy models is
+        # unavailable) only the Gemini and Claude families are given the benefit of the doubt.
+        if scope is not _BLOCKED and (live or not base_model.startswith(("gemini-", "claude-"))):
+            raise UnknownModelError(
+                raw_model,
+                getattr(scope, "label", None),
+                sorted(live) if live else sorted(_KNOWN_EFFORTS),
+            )
         supported = _heuristic_efforts(base_model, suffix_effort is not None)
     if not supported:
         return base_model, None

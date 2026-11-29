@@ -77,6 +77,9 @@ _FAKE_AGY = textwrap.dedent(
                                  "remaining_fraction": 0.5, "reset_time": "2026-12-01T00:00:00Z"}}]}}]}}}},
             }}))
             sys.exit(int(os.environ.get("FAKE_AGY_EXIT", "0")))
+    if "--model" in args and os.environ.get("FAKE_AGY_REJECT_MODEL") == args[args.index("--model") + 1]:
+        print("fake-agy: model rejected: " + os.environ["FAKE_AGY_REJECT_MODEL"], file=sys.stderr)
+        sys.exit(3)
     sys.exit(0)
     '''
 )

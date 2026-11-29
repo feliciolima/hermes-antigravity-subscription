@@ -1126,10 +1126,10 @@ class AntigravityPluginTests(unittest.TestCase):
         with patch("models._catalog_cache", warm), \
                 patch("process.resolve_agy_command", return_value="agy"), \
                 patch("models.subprocess.run") as run:
-            self.assertEqual(
-                models.resolve_model_and_effort("gemini-9-titan"),
-                ("gemini-9-titan", None),
-            )
+            # Not in the fresh list: refused here (it used to be passed to agy, which exits and
+            # leaves a BrokenPipe), and still without spawning agy again.
+            with self.assertRaises(models.UnknownModelError):
+                models.resolve_model_and_effort("gemini-9-titan")
         run.assert_not_called()
 
     def test_concurrent_lookups_spawn_agy_once(self):
