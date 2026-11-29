@@ -314,3 +314,50 @@ def test_core_reuses_one_client_for_the_whole_session_so_an_open_chat_keeps_its_
 
     new_chat = Session()  # /new
     assert new_chat._create_request_openai_client(reason="request_complete", api_kwargs={})._account.label == "b"
+
+
+# --- what will actually be served ----------------------------------------------------------
+
+
+def test_use_says_when_a_session_override_wins(acct_env, monkeypatch):
+    _signed_in("a", "b", "c")
+    monkeypatch.setenv("ANTIGRAVITY_ACCOUNT", "b")
+    text = account_command.handle("use c")
+    assert not text.startswith("Now serving c")
+    assert "ANTIGRAVITY_ACCOUNT" in text and "b" in text and "wins" in text
+    assert [r["label"] for r in _rows()][0] == "c"  # the stored choice did change
+    assert accounts.resolve_selected().label == "b"  # and the text matches what is served
+
+
+def test_use_says_when_the_config_dir_wins(acct_env, monkeypatch):
+    _signed_in("a", "b")
+    monkeypatch.setenv("ANTIGRAVITY_CONFIG_DIR", str(acct_env.tmp / "custom"))
+    text = account_command.handle("use b")
+    assert not text.startswith("Now serving")
+    assert "ANTIGRAVITY_CONFIG_DIR" in text and "wins" in text and "host" in text.lower()
+
+
+def test_use_with_an_override_for_the_same_account_is_a_plain_confirmation(acct_env, monkeypatch):
+    _signed_in("a", "b")
+    monkeypatch.setenv("ANTIGRAVITY_ACCOUNT", "b")
+    assert account_command.handle("use b").startswith("Now serving b")
+
+
+def test_use_ignores_a_non_account_row_that_shares_the_label(acct_env):
+    """Only account rows may be matched (a registered-label check alone would not catch a lookalike)."""
+    from agent.credential_pool import AUTH_TYPE_API_KEY, PooledCredential
+    from hermes_cli.auth import write_credential_pool
+
+    _signed_in("a", "b")
+    rows = _rows()
+    rows.append(
+        PooledCredential(
+            provider=PROVIDER, id="dup001", label="b", auth_type=AUTH_TYPE_API_KEY, priority=len(rows),
+            source="manual", access_token="x",
+        ).to_dict()
+    )
+    write_credential_pool(PROVIDER, rows)
+    text = account_command.handle("use b")
+    assert text.startswith("Now serving b"), text
+    first = _rows()[0]
+    assert first["label"] == "b" and first["source"] == accounts.ACCOUNT_SOURCE  # the account row moved

@@ -92,10 +92,32 @@ def list_text() -> str:
 
 
 def use_text(label: str) -> str:
+    """Switch, then say what a new session will actually use (an override can win over the switch)."""
     try:
         account = accounts.use_account(label)
     except accounts.AccountError as exc:
         return f"Error: {exc}"
+    try:
+        served = accounts.resolve_selected()
+    except accounts.AccountError as exc:
+        served, problem = None, str(exc)
+    else:
+        problem = ""
+    if os.environ.get("ANTIGRAVITY_CONFIG_DIR", "").strip():
+        return (
+            f"{account.label} is now the stored choice, but ANTIGRAVITY_CONFIG_DIR is set in this environment "
+            "and wins: accounts are ignored and the host login is used. Unset it, and start a new session, "
+            f"to use {account.label}."
+        )
+    override = os.environ.get("ANTIGRAVITY_ACCOUNT", "").strip()
+    if override and override != account.label:
+        return (
+            f"{account.label} is now the stored choice, but ANTIGRAVITY_ACCOUNT={override} is set in this "
+            f"environment and wins: new sessions use {override}. Unset it, and start a new session, "
+            f"to use {account.label}."
+        )
+    if served is None or served.label != account.label:
+        return f"{account.label} is now the stored choice, but a new session will not use it: {problem or 'see /antigravity list'}"
     return f"Now serving {account.label}. {OPEN_CHAT_NOTE}"
 
 

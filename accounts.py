@@ -379,8 +379,31 @@ def _store_owns_rows() -> bool:
 
 
 def _migrate_locked() -> int:
-    """migrate_placeholders without taking the lock (the caller holds it)."""
-    raw = _read_pool()
+    """migrate_placeholders without taking the selection lock (the caller holds it).
+
+    The rewrite is one transaction with core's own pool writers: it runs under core's auth-store lock
+    (reentrant, so ``write_credential_pool`` takes it again inside), from the re-read of the rows to the
+    end of the rollback. Without it a ``hermes auth remove`` or ``priority`` landing between our read and
+    our write was undone by the write, which put back the removed account or the old order. Lock order is
+    the selection lock first, core's lock second, as in register_account.
+    """
+    if not _stale_rows(_read_pool()):
+        return 0  # the hot path: nothing to migrate, nothing locked
+    try:
+        from hermes_cli.auth import _auth_store_lock, write_credential_pool
+    except ImportError as exc:
+        raise MigrationError("Hermes' pool lock or writer is not available; nothing was changed.") from exc
+    try:
+        with _auth_store_lock():
+            return _migrate_under_store_lock(write_credential_pool)
+    except AccountError:
+        raise
+    except Exception as exc:  # the lock timed out, or the store could not be read
+        raise MigrationError(f"Cannot run the pool rewrite under core's lock ({type(exc).__name__}); nothing was changed.") from exc
+
+
+def _migrate_under_store_lock(write_credential_pool: Any) -> int:
+    raw = _read_pool()  # again, now that no core writer can move under us: the plan comes from this read
     stale = _stale_rows(raw)
     if not stale:
         return 0
@@ -389,10 +412,6 @@ def _migrate_locked() -> int:
         # them and shadow the global ones). The owning home migrates them when it runs.
         logger.debug("Antigravity account rows come from the global root; placeholder migration skipped here.")
         return 0
-    try:
-        from hermes_cli.auth import write_credential_pool
-    except ImportError as exc:
-        raise MigrationError("Hermes' pool writer is not available; nothing was changed.") from exc
 
     stale_ids = {id(row) for row in stale}
     planned = [
@@ -413,7 +432,7 @@ def _migrate_locked() -> int:
         raise MigrationError(f"Cannot rewrite the pool ({type(exc).__name__}); nothing was changed.") from exc
     if landed == planned:
         return len(stale)
-    # The store does not read back as planned (a concurrent writer, a core change): put the old rows back.
+    # The store does not read back as planned (a core change): put the old rows back, still under the lock.
     try:
         write_credential_pool(PROVIDER_NAME, raw, token_bases=bases(landed))
         restored = _read_pool() == raw

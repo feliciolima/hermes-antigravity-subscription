@@ -125,12 +125,19 @@ def _no_window() -> dict[str, Any]:
     return {"creationflags": _CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 
+_PATH_STOP = r"""[^\s:;,'"()<>]"""
 _REDACT_RULES = (
     (re.compile(r"https?://\S+", re.I), "<url>"),
     (re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "<email>"),
+    # JWTs: the header starts "eyJ"; any of the dotted segments may be short.
+    (re.compile(r"\beyJ[\w-]{3,}(?:\.[\w-]*){0,2}"), "<token>"),
     (re.compile(r"\b(?:ya29\.|1//|AIza|GOCSPX-)[\w./~+=-]*"), "<token>"),
-    # An absolute path of two or more segments (POSIX, ~/..., or a drive path): HOME, account and temp dirs.
-    (re.compile(r"(?<![\w/.])(?:~|[A-Za-z]:\\|/)[^\s:;,'\"()<>]*[/\\][^\s:;,'\"()<>]*"), "<path>"),
+    # An absolute path (POSIX, ~/..., or a drive path). Directory names may contain spaces; the last
+    # element may not, so the text after the file name is kept.
+    (re.compile(r"""(?<![\w/.])(?:~|[A-Za-z]:[\\/]|/)(?:[^/\\\n:;,'"()<>]*[/\\])+""" + _PATH_STOP + "*"), "<path>"),
+    # A relative path: "./x", "../x", ".dotdir/x", or anything with two or more slashes.
+    (re.compile(r"(?<![\w/.<-])(?:\.{1,2}/|\.[\w-]+/)[\w.-]*(?:/[\w.-]*)*"), "<path>"),
+    (re.compile(r"(?<![\w/.<-])[\w.-]+(?:/[\w.-]+){2,}"), "<path>"),
     (re.compile(r"\b[A-Za-z0-9_+/=-]{32,}\b"), "<token>"),
 )
 

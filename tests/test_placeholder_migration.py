@@ -324,3 +324,134 @@ def test_resolution_migrates_once_and_survives_a_migration_failure(acct_env, mon
     with caplog.at_level("WARNING"):
         assert accounts.resolve_selected().label == "a"  # still served
     assert any("placeholder" in rec.message.lower() for rec in caplog.records)
+
+
+# --- the migration is one transaction with core's own pool writers ---------------------------
+#
+# ZEUS's probes on the live shape: a core CLI action that lands between the plugin's read and its
+# write was undone by the write (a removed account came back and was served; a priority switch was
+# reverted). The migration now holds core's auth-store lock from the read to the end of the rollback.
+
+
+def _live_shape():
+    _legacy_pool("felicioht4", "feliciorlima", "felicioht2")
+    # felicioht4 first, as on floki: the first account added is priority 0, the others follow in order.
+    assert [r["label"] for r in _raw_rows()] == ["felicioht4", "feliciorlima", "felicioht2"]
+
+
+def _race(monkeypatch, core_command, **kw):
+    """Run a core CLI command in another thread just before the plugin writes; return how it ended up."""
+    import threading
+
+    import hermes_cli.auth as auth_mod
+
+    real = auth_mod.write_credential_pool
+    outcome = {}
+
+    def racing(provider, entries, **kwargs):
+        if "thread" not in outcome:
+            thread = threading.Thread(target=lambda: _core_op(core_command, **kw), daemon=True)
+            outcome["thread"] = thread
+            thread.start()
+            thread.join(timeout=1.0)
+            outcome["finished_during_write"] = not thread.is_alive()
+        return real(provider, entries, **kwargs)
+
+    monkeypatch.setattr(auth_mod, "write_credential_pool", racing)
+    return outcome
+
+
+def test_a_concurrent_remove_is_not_undone_by_the_migration(acct_env, monkeypatch):
+    _live_shape()
+    outcome = _race(monkeypatch, "auth_remove_command", target="felicioht4")  # the active account
+    assert accounts.migrate_placeholders() in (2, 3)
+    outcome["thread"].join(timeout=10)
+    assert not outcome["finished_during_write"]  # core had to wait for the migration's transaction
+    assert [r["label"] for r in _raw_rows()] == ["feliciorlima", "felicioht2"]  # felicioht4 stayed removed
+    assert {r["access_token"] for r in _raw_rows()} == {f"{PROVIDER}:feliciorlima", f"{PROVIDER}:felicioht2"}
+    # ...and nobody is served without a choice: the removal is pending, as for any removal.
+    with pytest.raises(accounts.SelectionRequired):
+        accounts.resolve_selected()
+
+
+def test_a_concurrent_priority_switch_is_not_reverted_by_the_migration(acct_env, monkeypatch):
+    _live_shape()
+    outcome = _race(monkeypatch, "auth_priority_command", target="felicioht2", priority=0)
+    assert accounts.migrate_placeholders() == 3
+    outcome["thread"].join(timeout=10)
+    assert not outcome["finished_during_write"]
+    assert [r["label"] for r in _raw_rows()] == ["felicioht2", "felicioht4", "feliciorlima"]
+    assert {r["access_token"] for r in _raw_rows()} == {f"{PROVIDER}:{label}" for label in ("felicioht4", "feliciorlima", "felicioht2")}
+    assert accounts.resolve_selected().label == "felicioht2"  # the user's switch is what is served
+
+
+def test_the_migration_plans_from_the_rows_it_reads_under_the_lock(acct_env, monkeypatch):
+    """A core writer that wins the race before the lock is taken: the plan must come from its result."""
+    import hermes_cli.auth as auth_mod
+
+    _live_shape()
+    real_lock = auth_mod._auth_store_lock
+    state = {"done": False}
+
+    class Racing:
+        def __init__(self, *a, **k):
+            self._inner = real_lock(*a, **k)
+
+        def __enter__(self):
+            if not state["done"]:
+                state["done"] = True
+                _core_op("auth_remove_command", target="felicioht4")  # lands before our lock is held
+            return self._inner.__enter__()
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+    monkeypatch.setattr(auth_mod, "_auth_store_lock", Racing)
+    accounts.migrate_placeholders()
+    assert [r["label"] for r in _raw_rows()] == ["feliciorlima", "felicioht2"]
+    assert {r["access_token"] for r in _raw_rows()} == {f"{PROVIDER}:feliciorlima", f"{PROVIDER}:felicioht2"}
+
+
+def test_the_lock_is_held_from_the_read_to_the_end_of_the_rollback(acct_env, monkeypatch):
+    import hermes_cli.auth as auth_mod
+
+    _live_shape()
+    holder = auth_mod._auth_lock_holder_for(Path(auth_mod._auth_file_path()))
+    seen = []
+    real_read, real_write = accounts._read_pool, auth_mod.write_credential_pool
+
+    def read(*a, **k):
+        seen.append(("read", getattr(holder, "depth", 0)))
+        return real_read(*a, **k)
+
+    def write(provider, entries, **kw):
+        seen.append(("write", getattr(holder, "depth", 0)))
+        if sum(1 for kind, _ in seen if kind == "write") == 1:
+            entries = list(reversed(entries))  # make the readback disagree, to reach the rollback
+        return real_write(provider, entries, **kw)
+
+    monkeypatch.setattr(accounts, "_read_pool", read)
+    monkeypatch.setattr(auth_mod, "write_credential_pool", write)
+    with pytest.raises(accounts.MigrationError, match="rolled back"):
+        accounts.migrate_placeholders()
+    # the first read is the cheap "anything stale?" check; everything after it is inside the transaction
+    assert seen[0] == ("read", 0)
+    assert all(depth > 0 for _, depth in seen[1:]), seen
+    assert [kind for kind, _ in seen[1:]].count("write") == 2  # the write and the rollback
+    assert [r["label"] for r in _raw_rows()] == ["felicioht4", "feliciorlima", "felicioht2"]
+
+
+def test_a_lock_that_cannot_be_taken_changes_nothing(acct_env, monkeypatch):
+    import hermes_cli.auth as auth_mod
+
+    _live_shape()
+    before = _auth_json_bytes()
+
+    def boom(*a, **k):
+        raise TimeoutError("Timed out waiting for auth store lock")
+
+    monkeypatch.setattr(auth_mod, "_auth_store_lock", boom)
+    with pytest.raises(accounts.MigrationError):
+        accounts.migrate_placeholders()
+    assert _auth_json_bytes() == before
+    assert accounts.resolve_selected().label == "felicioht4"  # still served

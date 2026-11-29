@@ -197,6 +197,38 @@ def test_the_user_facing_reason_prefers_agy_s_own_error_field_and_falls_back_cle
     assert all(bad not in out for bad in FORBIDDEN) and "cannot open" in out
 
 
+# PR #4 L2: paths with spaces, relative paths and short JWT segments -------------------------
+
+
+@pytest.mark.parametrize(
+    "text, gone",
+    [
+        ("error opening /tmp/my dir/sub dir/state.db: denied", ("my dir", "sub dir", "state.db", "/tmp")),
+        ("cannot read /home/some user/.agy-accounts/a b/.gemini/token now", ("some user", "a b", ".agy-accounts", "token")),
+        ("failed: .gemini/antigravity-cli/token (missing)", (".gemini", "antigravity-cli", "token")),
+        ("see ./logs/agy/today.log for details", ("logs/agy", "today.log")),
+        ("wrote ../secrets/key.json", ("secrets", "key.json")),
+        ("missing ./credentials now", ("credentials",)),
+        ("cannot open ../oauth-token", ("oauth-token",)),
+        ("no such file .gemini/oauth-token here", ("oauth-token", ".gemini")),
+        ("opened antigravity-cli/state/db.sqlite", ("state/db", "db.sqlite")),
+        ("Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2ln refused", ("eyJ", "c2ln")),
+        ("id_token eyJhbGciOi.eyJzdWIiOiJ4.abc rejected", ("eyJ", "abc")),
+    ],
+)
+def test_the_redaction_covers_spaced_relative_paths_and_short_jwt_segments(text, gone):
+    out = process.redact_agy_text(text)
+    for fragment in gone:
+        assert fragment not in out, (fragment, out)
+    assert len(out.split()) >= 2  # a readable reason is left
+
+
+@pytest.mark.parametrize("text", ["use and/or retry", "5/10 buckets left", "run /new now", "model gemini-3.8-flash is fine",
+                                  "exit code 3: model rejected", "a.b.c version 1.5.20"])
+def test_the_redaction_leaves_ordinary_text_alone(text):
+    assert process.redact_agy_text(text) == text
+
+
 # L5: a blocked selection is the selection's error, not an unknown model ---------------------
 
 
