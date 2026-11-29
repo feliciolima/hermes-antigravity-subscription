@@ -23,10 +23,11 @@ USAGE = (
     "  /antigravity use <label>     switch to that account"
 )
 
-# Verified in Hermes core (agent/client_lifecycle.py: the request client is cached and reused while the
-# credential is unchanged) and in this plugin (a client binds its account once, in __init__).
+# An account is resolved per request from the model id (client.py `_ensure_bound`): a model name without "@"
+# uses the default account at every request, a name ending in "@<label>" keeps that account.
 OPEN_CHAT_NOTE = (
-    "Chats that are already open keep the account they started with. Start a new session (/new) to use it."
+    "Chats on a model name without \"@\" use the new default account from their next message, and their "
+    "history is then sent to that Google account. Chats on a model named <model>@<label> keep their account."
 )
 
 
@@ -45,7 +46,10 @@ def list_text() -> str:
     except ImportError:
         from usage import fetch_subscription_usage
 
-    lines = [f"Antigravity accounts ({PROVIDER}):"]
+    lines = [
+        f"Antigravity accounts ({PROVIDER}):",
+        '  "default" is the account that model ids without "@" use; "<model>@<label>" names its own account.',
+    ]
     if os.environ.get("ANTIGRAVITY_CONFIG_DIR", "").strip():
         lines.append("  Note: ANTIGRAVITY_CONFIG_DIR is set; it wins and registered accounts are ignored.")
     try:
@@ -72,7 +76,7 @@ def list_text() -> str:
     for account in listed:
         marks = []
         if served is not None and account.label == served.label:
-            marks.append("active")
+            marks.append("default")
         if override and account.label == override:
             marks.append("session override")
         signed = accounts.has_token(account)
@@ -87,7 +91,10 @@ def list_text() -> str:
         lines.append(f'  ANTIGRAVITY_ACCOUNT="{override}" is not registered; requests will fail.')
     if notice:
         lines.append(f"  Selection required: {notice}")
-    lines.append("  Switch: /antigravity use <label>")
+    lines.append("  Switch the default: /antigravity use <label>")
+    lines.append(
+        "  The account of this chat is the one in its model name (<model>@<label>); this command cannot see it."
+    )
     return "\n".join(lines)
 
 

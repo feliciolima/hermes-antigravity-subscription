@@ -73,7 +73,7 @@ def test_list_shows_every_account_with_the_marker_exactly_as_it_is_served(acct_e
     accounts.register_account("unsigned")
     text = account_command.handle("list")
     rows = {ln.split()[0]: ln for ln in text.splitlines() if ln.split() and ln.split()[0] in ("a", "b", "c", "unsigned")}
-    assert "active" in rows["a"] and "active" not in rows["b"] and "active" not in rows["c"]
+    assert "default" in rows["a"] and "default" not in rows["b"] and "default" not in rows["c"]
     assert "signed in" in rows["a"] and "50%" in rows["a"]  # quota summary from the fake agy
     assert "not signed in" in rows["unsigned"]
     assert "/antigravity use <label>" in text
@@ -84,7 +84,7 @@ def test_list_marks_what_the_session_override_would_serve(acct_env, monkeypatch)
     _signed_in("a", "b")
     monkeypatch.setenv("ANTIGRAVITY_ACCOUNT", "b")
     rows = {ln.split()[0]: ln for ln in account_command.handle("list").splitlines() if ln.split() and ln.split()[0] in ("a", "b")}
-    assert "active" in rows["b"] and "active" not in rows["a"]
+    assert "default" in rows["b"] and "default" not in rows["a"]
 
 
 def test_list_says_when_a_selection_is_required_and_marks_nobody(acct_env):
@@ -92,7 +92,7 @@ def test_list_says_when_a_selection_is_required_and_marks_nobody(acct_env):
     _native("auth_remove_command", target="a")
     text = account_command.handle("list")
     assert "selection" in text.lower() and "/antigravity use" in text
-    assert not any("active" in ln for ln in text.splitlines() if ln.split() and ln.split()[0] == "b")
+    assert not any("default" in ln for ln in text.splitlines() if ln.split() and ln.split()[0] == "b")
 
 
 def test_list_with_no_accounts_points_at_hermes_auth_add(acct_env):
@@ -237,23 +237,27 @@ def test_the_rest_of_the_fail_closed_rules_are_unchanged(acct_env):
 # --- open chats ----------------------------------------------------------------------------
 
 
-def test_the_reply_tells_the_user_that_open_chats_keep_their_account(acct_env):
+def test_the_reply_says_what_happens_to_chats_on_a_bare_model_and_on_an_account_model(acct_env):
     _signed_in("a", "b")
     text = account_command.handle("use b")
-    assert "b" in text
-    assert "already open" in text.lower() and "new session" in text.lower() and "/new" in text
+    assert text.startswith("Now serving b")
+    assert 'without "@"' in text and "next message" in text and "history is then sent" in text
+    assert "<model>@<label>" in text and "keep their account" in text
 
 
-def test_a_live_client_keeps_its_account_after_use_and_a_new_one_gets_the_new_account(acct_env, made):
+def test_a_live_client_follows_the_default_for_bare_ids_and_keeps_an_account_named_in_the_model(acct_env, made):
     _signed_in("a", "b")
     live = AntigravityClient()
     made.append(live)
     assert live._account.label == "a"
     account_command.handle("use b")
-    assert live._account.label == "a"  # bound at creation (client.py), as the reply says
-    fresh = AntigravityClient()
-    made.append(fresh)
-    assert fresh._account.label == "b"
+    assert live._account.label == "a"  # nothing moves until the next request
+    for model, expected in (("a-flash@a", "a"), ("b-flash", "b"), ("a-flash@a", "a")):
+        try:
+            live.chat.completions.create(model=model, messages=[{"role": "user", "content": "hi"}])
+        except (RuntimeError, OSError):
+            pass  # the fake agy ends the turn at once; the binding is what is checked
+        assert live._account.label == expected, model
 
 
 # --- the command surface -------------------------------------------------------------------
@@ -273,13 +277,11 @@ def test_the_profile_exposes_the_command_for_the_companion(acct_env):
     assert accounts.resolve_selected().label == "b"
 
 
-def test_core_reuses_one_client_for_the_whole_session_so_an_open_chat_keeps_its_account(acct_env, made):
-    """The open-chat answer, with core's own per-request client slot (agent/client_lifecycle.py).
+def test_core_reuses_one_client_for_the_whole_session_and_the_account_follows_each_request(acct_env, made):
+    """Core's own per-request client slot (agent/client_lifecycle.py) hands the same client back every turn.
 
-    A session asks core for a request client every turn. Core keeps that client in a slot and hands
-    the same object back while the credential is unchanged and the previous turn finished cleanly, so
-    the plugin's client (bound to one account in __init__) lives as long as the session. A new session
-    builds a new client, which binds whatever resolve_selected() says then.
+    The client no longer fixes its account for life: each request resolves it from its model id, so the same
+    client object serves a bare id with the default account of the moment and `m@label` with that label.
     """
     from agent.client_lifecycle import ClientLifecycleMixin
     from providers import get_provider_profile
@@ -309,7 +311,12 @@ def test_core_reuses_one_client_for_the_whole_session_so_an_open_chat_keeps_its_
     account_command.handle("use b")  # the user switches in the middle of the chat
 
     turn2 = chat._create_request_openai_client(reason="request_complete", api_kwargs={})
-    assert turn2 is turn1 and turn2._account.label == "a"  # same client, same account: the open chat is unchanged
+    assert turn2 is turn1  # core reuses the client for the session
+    try:
+        turn2.chat.completions.create(model="b-flash", messages=[{"role": "user", "content": "hi"}])
+    except (RuntimeError, OSError):
+        pass
+    assert turn2._account.label == "b"  # the bare id followed the new default at this request
     chat._close_request_openai_client(turn2, reason="request_complete")
 
     new_chat = Session()  # /new

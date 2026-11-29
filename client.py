@@ -436,6 +436,9 @@ def _force_rmtree(path: str) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
+_UNBOUND: Any = object()
+
+
 class AntigravityClient:
     """OpenAI-compatible client facade driving Antigravity CLI.
 
@@ -479,14 +482,13 @@ class AntigravityClient:
         cwd: str | None = None,
         **_: Any,
     ):
-        # The account is resolved ONCE, here, before anything is created, and kept for the
-        # life of the client: a later switch (priority change, ANTIGRAVITY_ACCOUNT) only
-        # affects clients created afterwards. None means upstream single-account behaviour.
-        # A selection that cannot be used raises a typed AccountError.
-        self._account = _accounts.resolve_selected()
-        self._token_dir = self._account.config_dir if self._account is not None else None
-        if self._account is not None:
-            logger.info("Antigravity client bound to account %s", self._account.label)
+        # The account of a request is resolved PER REQUEST from its model id ("<model>@<label>" names an
+        # account; a bare id uses the default one). Here the client only starts out on the default
+        # account when that is usable, so a client is cheap to create and a pending removal does not
+        # stop it from serving a request that names its account. See _ensure_bound.
+        self._account = None
+        self._token_dir = None
+        self._bound_key = _UNBOUND
         self.api_key = api_key or "antigravity-directsdk"
         self.base_url = base_url or AGY_MARKER_BASE_URL
         self._command = command or resolve_agy_command()
@@ -499,7 +501,7 @@ class AntigravityClient:
             self._cwd = self._temp_dir.name
 
         # Isolate agy state and session index from the user's real ~/.gemini/antigravity-cli
-        self._isolated_home, self._isolated_gemini_dir = self._setup_home()
+        self._isolated_home, self._isolated_gemini_dir = self._start_binding()
 
         # A Hermes process that died without close() leaves its agy worker
         # orphaned, holding a conversation open on the shared account (the
@@ -623,11 +625,98 @@ class AntigravityClient:
             + (f": {reason}" if reason else ".")
         )
 
+    @property
+    def _request_state(self) -> threading.local:
+        """Per-thread facts about the request being started (the key of the account it resolved to)."""
+        state = self.__dict__.get("_request_state_tl")
+        if state is None:
+            state = self.__dict__.setdefault("_request_state_tl", threading.local())
+        return state
+
+    def _binding_key(self) -> Any:
+        """The account the isolated HOME belongs to: its label, "" for upstream, or _UNBOUND before any is chosen.
+
+        A client built without __init__ (tests) is taken to belong to its ``_account``.
+        """
+        if "_bound_key" not in self.__dict__:
+            return self._key_of(self._account)
+        return self._bound_key
+
     def _setup_home(self) -> tuple[Path, Path]:
         """The client's isolated HOME, holding only the bound account's token in account mode."""
+        if self._binding_key() is _UNBOUND:
+            return self._empty_home()
         if self._token_dir is None:
             return setup_isolated_home(self._cwd)
         return setup_isolated_home(self._cwd, config_dir=self._token_dir)
+
+    def _empty_home(self) -> tuple[Path, Path]:
+        """An isolated HOME with no token at all: nothing can authenticate from it."""
+        return setup_isolated_home(self._cwd, config_dir=Path(self._cwd) / ".no-account")
+
+    def _start_binding(self) -> tuple[Path, Path]:
+        """Start on the default account if it is usable; otherwise stay unbound (a request binds one)."""
+        try:
+            default = _accounts.resolve_selected()
+        except _accounts.AccountError:
+            logger.debug("No usable default Antigravity account at client creation", exc_info=True)
+            return self._empty_home()
+        self._set_binding(default)
+        return self._setup_home()
+
+    def _set_binding(self, account: Any) -> None:
+        self._account = account
+        self._token_dir = account.config_dir if account is not None else None
+        self._bound_key = account.label if account is not None else ""
+        if account is not None:
+            logger.info("Antigravity client bound to account %s", account.label)
+
+    @staticmethod
+    def _key_of(account: Any) -> str:
+        return account.label if account is not None else ""
+
+    def _ensure_bound(self, account: Any, *, have_worker_lock: bool) -> None:
+        """Make this client's isolated HOME, token and env those of ``account`` before anything is spawned.
+
+        A different account needs a quiet client: the worker lock held by this request (no turn in flight)
+        and no other agy process of this client running. The old worker is terminated and the old isolated
+        HOME deleted, so nothing of the previous account (token link, conversations, settings) is reused;
+        the chat history is sent in full to the new account on the next spawn. If the client is busy the
+        request fails closed rather than waiting or mixing accounts.
+        """
+        key = self._key_of(account)
+        if self._binding_key() == key:
+            return
+        if not have_worker_lock:
+            raise RuntimeError(
+                "Antigravity client is busy with another account's request; retry when it has finished."
+            )
+        with self._lock:
+            if self._binding_key() == key:
+                return
+            if self._active_processes - {self._worker_proc}:
+                raise RuntimeError(
+                    "Antigravity client is busy with another account's request; retry when it has finished."
+                )
+            previous = self._binding_key()
+            self._terminate_worker_locked(keep_conversation=False)
+            shutil.rmtree(self._isolated_home, ignore_errors=True)  # none of the old account's state is reused
+            self._set_binding(account)
+            self._isolated_home, self._isolated_gemini_dir = self._setup_home()
+            logger.info(
+                "Antigravity client switched account (%s -> %s): worker and isolated HOME recreated",
+                previous if previous is not _UNBOUND else "unbound",
+                key or "default login",
+            )
+
+    def _require_binding_locked(self) -> None:
+        """Called with ``self._lock`` held, right before a spawn: HOME, token and env must be the request's account's."""
+        bound = self._binding_key()
+        if bound is _UNBOUND:
+            raise RuntimeError("Antigravity client has no account bound; nothing was started.")
+        expected = getattr(self._request_state, "key", None)
+        if expected is not None and expected != bound:
+            raise RuntimeError("Antigravity account binding changed while the request was starting; retry.")
 
     def _sync_token(self) -> None:
         if self._token_dir is None:
@@ -639,10 +728,13 @@ class AntigravityClient:
         self,
         model: str | None,
         reasoning_effort: str | None = None,
+        account: Any = _UNBOUND,
     ) -> tuple[str, str | None]:
-        if self._account is None:
+        if account is _UNBOUND:
+            account = self._account
+        if account is None:
             return resolve_model_and_effort(model, reasoning_effort)
-        return resolve_model_and_effort(model, reasoning_effort, account=self._account)
+        return resolve_model_and_effort(model, reasoning_effort, account=account)
 
     def _agent_args(self) -> list[str]:
         args: list[str] = []
@@ -1119,6 +1211,7 @@ class AntigravityClient:
                     self._worker_cpu_at_activity[proc] = cpu
                 return proc
 
+            self._require_binding_locked()
             self._terminate_worker_locked(keep_conversation=bool(conversation_id))
 
             # Multiple agy processes share one Google account; whoever
@@ -1260,6 +1353,7 @@ class AntigravityClient:
         # Stop must also reach concurrent oneshots, not just the worker.
         with self._lock:
             self._raise_if_cancelled()
+            self._require_binding_locked()
             self._sync_token()
             proc = subprocess.Popen(
                 cmd_args,
@@ -1333,18 +1427,22 @@ class AntigravityClient:
         if self.is_closed:
             raise RuntimeError("AntigravityClient is closed.")
 
-        if self._account is not None:
-            # Fail closed: the bound account's own token, or an error. No other login is consulted.
-            _accounts.require_signed_in(self._account)
+        # The account of THIS request, from its model id: "<model>@<label>" names one, a bare id uses the
+        # default. Fail closed: a typed error, never another account's login or the host's.
+        target = _accounts.resolve_request(model)
+        account = target.account
+        if account is not None:
+            _accounts.require_signed_in(account)
         elif not is_authenticated():
             raise RuntimeError(
                 "Antigravity CLI is not authenticated. Please run 'agy' in your terminal "
                 "to log in with your Google account."
             )
         self._restore_pruned_workspace()
+        self._request_state.key = self._key_of(account)
 
         effort_param = reasoning_effort or extra_kwargs.get("reasoning_effort")
-        resolved_model, effort = self._resolve_model_and_effort(model, effort_param)
+        resolved_model, effort = self._resolve_model_and_effort(target.model, effort_param, account)
         messages_list = list(messages or [])
         # Hermes' streaming caller passes an httpx.Timeout, not a scalar; use
         # its read budget instead of silently falling back to the default.
@@ -1364,6 +1462,12 @@ class AntigravityClient:
         )
 
         worker_acquired = self._worker_lock.acquire(blocking=False)
+        try:
+            self._ensure_bound(account, have_worker_lock=worker_acquired)
+        except BaseException:
+            if worker_acquired:
+                self._worker_lock.release()
+            raise
         if worker_acquired:
             try:
                 self._ensure_worker_media_permissions(turn_media_paths, worker_turn=True)

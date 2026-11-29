@@ -30,6 +30,7 @@ stored ``home`` is display metadata and is never trusted.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import json
 import logging
@@ -62,6 +63,10 @@ PLACEHOLDER_TOKEN = PROVIDER_NAME
 _PLACEHOLDER_PREFIX = PROVIDER_NAME + ":"
 
 _LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+# The desktop folds "<id>-fast" into "<id>" (its fast toggle) and drops "<id>-<8 digits>" when "<id>"
+# exists. With model ids "<model>@<label>" a label ending that way would make one account's row the
+# "fast" variant of another's, and a click would cross accounts. Such labels get no model rows.
+_ROW_UNSAFE_LABEL_RE = re.compile(r"(?:-fast|-\d{8})$", re.IGNORECASE)
 _warned_config_dir = False
 
 
@@ -103,6 +108,26 @@ class SelectionStateError(AccountError):
     code = "selection_state_error"
 
 
+class InvalidModelAccount(AccountError, ValueError):
+    """The account part of a model id ``<model>@<label>`` is malformed.
+
+    The wording says "unknown model", which Hermes' error classifier reads as a permanent
+    model-not-found error, so its retry ladder stays out.
+    """
+
+    code = "invalid_model_account"
+
+
+class AccountConflict(AccountError):
+    """Two explicit selectors name different accounts (or the config dir excludes accounts).
+
+    A request must never be served by something other than what it names, so this is an error,
+    not a precedence rule.
+    """
+
+    code = "account_conflict"
+
+
 class MigrationError(AccountError):
     """Rewriting the placeholder tokens failed; the pool was left as it was."""
 
@@ -140,6 +165,42 @@ def validate_label(label: Any) -> str:
             "and must not start with '.' or '-'."
         )
     return label
+
+
+def is_row_safe(label: str) -> bool:
+    """True when ``<model>@<label>`` rows cannot be folded together by the desktop's family collapse."""
+    return not _ROW_UNSAFE_LABEL_RE.search(label)
+
+
+def split_model_id(raw: Any) -> tuple[str, str | None]:
+    """Split ``<agy model id>@<label>`` at the LAST ``@`` of the raw string (labels keep their case).
+
+    No ``@`` returns ``(model, None)``. An empty model, a second ``@`` in the model part or an invalid label
+    raises InvalidModelAccount. ``@`` is outside the label alphabet, so the split is unambiguous.
+    """
+    text = raw if isinstance(raw, str) else ("" if raw is None else str(raw))
+    if "@" not in text:
+        return text, None
+    model, _, label = text.rpartition("@")
+    try:
+        if not model or "@" in model:
+            raise InvalidLabel("model part")
+        validate_label(label)
+    except InvalidLabel:
+        raise InvalidModelAccount(
+            f'Unknown model "{text}": a model id with an account is "<model>@<label>", with one "@" and a '
+            "valid account label (letters, digits, '.', '_' or '-')."
+        ) from None
+    return model, label
+
+
+def strip_account(raw: Any) -> str:
+    """The model id without its ``@<label>`` part, for hooks that must not fail on odd input."""
+    text = raw if isinstance(raw, str) else ("" if raw is None else str(raw))
+    try:
+        return split_model_id(text)[0]
+    except InvalidModelAccount:
+        return text
 
 
 def placeholder_for(label: str) -> str:
@@ -637,6 +698,40 @@ def resolve_selected() -> Account | None:
     return get_selected()
 
 
+RequestTarget = collections.namedtuple("RequestTarget", "account model")
+
+
+def resolve_request(raw_model: Any) -> RequestTarget:
+    """The account that must serve one request, and the model id without its account part.
+
+    A bare id uses the default account exactly as ``resolve_selected`` does. ``<model>@<label>`` names the
+    account: it is served for that request only, after the same checks as any account (registered plugin
+    row, own sign-in, valid label). Nothing is written: no marker, no priority move, no migration, and a
+    pending removal is neither cleared nor consulted, so bare ids keep failing until the user chooses.
+    At most one explicit selector decides; two that disagree are an AccountConflict, never a precedence.
+    """
+    model, label = split_model_id(raw_model)
+    if label is None:
+        return RequestTarget(resolve_selected(), model)
+    if os.environ.get("ANTIGRAVITY_CONFIG_DIR", "").strip():
+        raise AccountConflict(
+            f'Model "{model}@{label}" names an account, but ANTIGRAVITY_CONFIG_DIR is set: it makes the plugin '
+            "ignore registered accounts. Unset it, or use the model id without \"@\"."
+        )
+    override = os.environ.get("ANTIGRAVITY_ACCOUNT", "").strip()
+    if override and override != label:
+        raise AccountConflict(
+            f'Model "{model}@{label}" names account "{label}", but ANTIGRAVITY_ACCOUNT="{override}" is set. '
+            "Unset it, or ask for the account it names."
+        )
+    if label not in {a.label for a in list_accounts()}:
+        raise UnknownAccount(
+            f'Model "{model}@{label}" names account "{label}", which is not a registered Antigravity account '
+            f"(see `hermes auth list {PROVIDER_NAME}`)."
+        )
+    return RequestTarget(require_signed_in(Account(label)), model)
+
+
 def token_path(account: Account) -> Path | None:
     """The account's token file if present, searched only inside its own config dir."""
     for name in _TOKEN_FILENAMES:
@@ -667,9 +762,14 @@ def require_signed_in(account: Account) -> Account:
 
 
 def check_registrable(label: str) -> None:
-    """Raise InvalidLabel if ``label`` is unusable as a new account (bad characters, case collision)."""
+    """Raise InvalidLabel if ``label`` is unusable as a new account (bad characters, case collision, row hazard)."""
     validate_label(label)
     existing = [a.label for a in list_accounts()]
+    if label not in existing and not is_row_safe(label):
+        raise InvalidLabel(
+            f'Account label "{label}" ends in "-fast" or in "-" and 8 digits: the desktop would fold its '
+            "model rows into another account's. Pick another label (existing accounts with such a label keep working but get no model rows)."
+        )
     if label not in existing and label.lower() in {e.lower() for e in existing}:
         raise InvalidLabel(f'Account "{label}" collides with an existing label that differs only by case.')
 
