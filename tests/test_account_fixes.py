@@ -644,3 +644,26 @@ def test_registering_reads_the_marker_inside_the_lock(acct_env):
     assert done.wait(5)
     thread.join()
     assert _marker() == {"selected": "a", "known": ["a", "b", "late"]}
+
+
+# L9: a writer needs the lock (a reader may go without)
+
+
+def test_writers_fail_with_a_typed_error_when_the_lock_cannot_be_opened(acct_env):
+    _add("a", "b")
+    plant_token(accounts.account_config_dir("c"), "c")  # signed in already: add skips agy
+    lock = accounts.selection_marker_path().with_suffix(".lock")
+    lock.unlink()
+    lock.mkdir()  # a directory where the lock file belongs
+    before = accounts.selection_marker_path().read_text()
+    with pytest.raises(accounts.SelectionStateError):
+        accounts.confirm_selected("a")
+    with pytest.raises(SystemExit, match="Cannot lock the Antigravity selection file"):  # refresh words it for the CLI
+        account_auth.auth_handler("refresh", _args(target="a"))
+    with pytest.raises(accounts.SelectionStateError):  # add lets the typed error through; Hermes prints it
+        account_auth.auth_handler("add", _args(label="c"))
+    with pytest.raises(accounts.SelectionStateError):
+        accounts.reset_selection()
+    assert [a.label for a in accounts.list_accounts()] == ["a", "b"]  # nothing was registered
+    assert accounts.selection_marker_path().read_text() == before
+    assert accounts.resolve_selected().label == "a"  # a reader still goes without the lock
