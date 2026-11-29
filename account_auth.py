@@ -3,7 +3,7 @@
 Hermes calls ``auth_handler(action, args)`` first for these four actions and owns
 ``list``, ``remove`` and ``priority`` on the credential pool. Switching accounts is
 ``hermes auth priority <provider> <label> 0``; removing one is ``hermes auth remove``.
-After removing the active account the next row is not served until the user picks it:
+After removing any account nothing is served until the user picks one:
 ``hermes auth refresh <provider> <label>`` records that choice (see accounts.get_selected).
 
 Sign-in is agy's own: ``agy`` runs with the account home as HOME, prints its Google
@@ -70,7 +70,7 @@ def _refresh(target: Any) -> None:
             "agy refreshes its own sign-in. To sign an account in again, remove its token file "
             f"and run: hermes auth add {PROVIDER} --label <label>\n"
             f"To choose the account that serves requests: hermes auth refresh {PROVIDER} <label> "
-            "(needed after removing the active account)."
+            "(needed after removing any account)."
         )
         return
     try:

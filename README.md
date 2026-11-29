@@ -332,7 +332,7 @@ hermes auth list antigravity-subscription-directsdk                  # accounts,
 hermes auth status antigravity-subscription-directsdk                # sign-in state and quota per account
 hermes auth priority antigravity-subscription-directsdk second 0     # switch: this account now serves
 hermes auth remove antigravity-subscription-directsdk second         # unregister (the sign-in directory stays)
-hermes auth refresh antigravity-subscription-directsdk second        # choose the serving account after removing the active one
+hermes auth refresh antigravity-subscription-directsdk second        # choose the serving account after removing any account
 ANTIGRAVITY_ACCOUNT=second hermes chat ...                           # this session only; the stored choice is unchanged
 ```
 
@@ -340,15 +340,22 @@ ANTIGRAVITY_ACCOUNT=second hermes chat ...                           # this sess
 
 1. `ANTIGRAVITY_CONFIG_DIR` set: upstream behaviour, the explicit directory wins and accounts are ignored (one warning is logged).
 2. `ANTIGRAVITY_ACCOUNT=<label>`: that registered account, or an error if it is not registered.
-3. The credential pool's priority-0 row, if you chose it (`hermes auth priority ... <label> 0` moves an account there). The first account you add is active; later ones are not until you switch. See "Removing the active account" below.
+3. The credential pool's priority-0 row, if you chose it (`hermes auth priority ... <label> 0` moves an account there). The first account you add is active; later ones are not until you switch. See "Removing an account" below.
 4. No account registered: upstream single-account behaviour, byte for byte.
 
-**Removing the active account.** Hermes renumbers the pool when a row is removed, so the next account becomes priority 0 and `hermes auth list` puts its `←` on it. The plugin does not serve it: nobody chose it. Requests (and new clients) fail with `No Antigravity account is selected` until you choose one explicitly, in either way:
+**Removing an account.** Removing any account, the active one or not, needs a new explicit choice before anything is served. Hermes renumbers the pool on a removal, so a row nobody chose can become priority 0 and `hermes auth list` puts its `←` on it; and a removal you did not expect should not go unnoticed. Until you choose, requests and new clients fail with `No Antigravity account is selected`. Choose in either way:
 
 - `hermes auth refresh antigravity-subscription-directsdk <label>` records `<label>` as the selected account. It must already be at priority 0 (move it first with `hermes auth priority ... <label> 0`); otherwise the command says so and changes nothing.
-- `ANTIGRAVITY_ACCOUNT=<label>` for one session.
+- `ANTIGRAVITY_ACCOUNT=<label>` for one session. It serves that account but does not clear the pending removal: without it, the next session fails again until `refresh`.
 
-The plugin keeps one small file for this, `<accounts dir>/.selected`: the selected label only, mode `0600`, replaced atomically. `hermes auth priority ... <label> 0` on a registered account is a choice and serves at once; the file follows it the next time a request, `hermes auth status` or `hermes auth add` runs. `hermes auth status` shows the real state (no `active` mark while a selection is required); `hermes auth list` only shows pool order. Re-adding a removed label does not count as a choice. With one account, or none, nothing changes: removing the only account returns to upstream single-account behaviour. Known gap: if you switch to account B and remove B before any request, status or add has seen the switch, the earlier account A is served without a new choice.
+How it works: the plugin keeps one small file, `<accounts dir>/.selected`: the selected label and the labels registered when it was last confirmed (labels only, mode `0600`, replaced atomically). If any of those labels is no longer in the pool, the selection is required, whichever row is priority 0.
+
+- Adding an account does not invalidate the selection and does not change who is served; the new label joins the list.
+- `hermes auth priority ... <label> 0` is a choice when nothing was removed: it serves at once and the file follows it. It does not clear a pending removal: removal wins until `refresh` (so switch to B, remove B, and A is not served).
+- Re-adding a removed label does not count as a choice.
+- With one account, or none, nothing changes: removing the only account returns to upstream single-account behaviour.
+- `hermes auth status` shows the real state (no `active` mark while a selection is required); `hermes auth list` only shows pool order.
+- A Hermes profile that falls back to the global pool rows, or a pool edited by hand, changes the set of labels the same way a removal does and asks for a new choice.
 
 If the first pool row is not an Antigravity account (a hand-added row), no account is active and requests fail until you move one to the top.
 
@@ -365,7 +372,7 @@ If the first pool row is not an Antigravity account (a hand-added row), no accou
 | :--- | :--- |
 | Account list and order | Hermes credential pool (`auth.json` under the Hermes home): a label and a placeholder token, never a credential. A profile with no rows of its own reads the global root's rows, as for any pooled provider. |
 | Sign-in of one account | `~/.agy-accounts/<label>/` (mode `0700`), written by `agy` itself. Override the parent with `ANTIGRAVITY_ACCOUNTS_DIR`. The plugin sets the mode only of directories it creates, never of an existing accounts directory, and refuses a symlinked accounts directory or account directory. |
-| Selected account | `~/.agy-accounts/.selected`: one label, mode `0600`. |
+| Selected account | `~/.agy-accounts/.selected`: the selected label and the registered labels (JSON, labels only), mode `0600`. |
 
 The plugin never reads token contents, never copies a token, stores no e-mail address and never deletes an account directory. The directory is derived from the validated label (`[A-Za-z0-9._-]`, 1 to 64 characters, not starting with `.` or `-`); a `home` value in a pool row is ignored.
 

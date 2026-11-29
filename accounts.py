@@ -6,11 +6,13 @@ private account home that ``agy`` itself writes (``~/.agy-accounts/<label>/``).
 Hermes owns add, list, priority and remove. The account served is the pool's priority-0
 row, or the one named by ``ANTIGRAVITY_ACCOUNT``.
 
-Removing the active account makes Hermes renumber the rest, so the next row becomes
-priority 0 without anyone choosing it. That row is not served: a small marker file in the
-accounts directory (a label, mode 0600) records the account that was selected, and an
-active row that the marker does not vouch for raises SelectionRequired until the user
-picks one with ``hermes auth refresh <provider> <label>`` or ``ANTIGRAVITY_ACCOUNT``.
+Removing any account (active or not) needs a new explicit choice before anything is
+served. Hermes renumbers the pool on a removal, so the next row can become priority 0
+without anyone choosing it. A small marker file in the accounts directory (labels only,
+mode 0600) records the selected account and the labels registered when it was confirmed;
+if one of those labels is gone, SelectionRequired is raised until the user runs
+``hermes auth refresh <provider> <label>`` (the label at priority 0). The ``ANTIGRAVITY_ACCOUNT``
+override serves its own account for that session but does not clear a pending removal.
 
 Fail closed: once at least one account is registered, a request is served by the
 selected account's own token or it fails. It is never served by another row, by the
@@ -23,6 +25,7 @@ stored ``home`` is display metadata and is never trusted.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -162,26 +165,37 @@ def _selected_path() -> Path:
     return accounts_root() / _SELECTED_FILE
 
 
-def read_selected() -> str | None:
-    """The label the user last selected, or None (absent, unreadable or not a valid label)."""
+def _read_marker() -> tuple[str, frozenset[str]] | None:
+    """The marker as (selected label, labels known at that time), or None if absent or damaged."""
     path = _selected_path()
     try:
         if path.is_symlink() or not path.is_file():
             return None
-        return validate_label(path.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        selected = validate_label(data["selected"])
+        known = frozenset(validate_label(x) for x in data["known"])
+    except (OSError, ValueError, KeyError, TypeError):
         return None
+    return (selected, known) if selected in known else None
 
 
-def _write_selected(label: str) -> None:
-    """Record ``label`` as the selected account: label only, mode 0600, atomic replace."""
+def read_selected() -> str | None:
+    """The label the user last selected, or None."""
+    marker = _read_marker()
+    return marker[0] if marker else None
+
+
+def _write_marker(selected: str, known: Any) -> None:
+    """Record the selected label and the registered labels seen then: labels only, mode 0600, atomic."""
+    labels = sorted({validate_label(x) for x in known} | {validate_label(selected)})
     _make_private_dir(accounts_root(), parents=True)
     path = _selected_path()
     tmp = path.with_name(f"{_SELECTED_FILE}.{uuid.uuid4().hex}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(validate_label(label) + "\n")
+            json.dump({"selected": selected, "known": labels}, fh)
+            fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
@@ -271,26 +285,28 @@ def get_active() -> Account | None:
 def get_selected() -> Account | None:
     """The priority-0 account, but only if the user chose it. None means no account registered.
 
-    The marker names the last selected account. If that account is still registered the
-    user has moved the priority by hand (``hermes auth priority``), which is a choice, and
-    the marker follows. If it is gone (removed, so Hermes promoted the next row) or missing,
-    raise SelectionRequired.
+    The marker holds the selected label and the labels that were registered when it was last
+    confirmed. If any of those is gone from the pool, an account was removed (active or not):
+    raise SelectionRequired, whichever row is priority 0 now. Only ``hermes auth refresh`` (or
+    a first ``add``) clears that; a ``hermes auth priority`` switch does not. A switch with no
+    removal pending is a choice and the marker follows it, as do newly added accounts.
     """
     active = get_active()
     if active is None:
         return None
-    marked = read_selected()
-    if marked is None or marked not in {a.label for a in list_accounts()}:
+    registered = {a.label for a in list_accounts()}
+    marker = _read_marker()
+    if marker is None or marker[1] - registered:
         raise SelectionRequired(
-            "No Antigravity account is selected: the previously selected account is gone or was never "
-            f"recorded. Registered: {', '.join(a.label for a in list_accounts())}. "
+            "No Antigravity account is selected: an account was removed, or no selection was recorded. "
+            f"Registered: {', '.join(sorted(registered))}. "
             f"Pick one: hermes auth refresh {PROVIDER_NAME} <label> "
             "(the label must be at priority 0; move it first with "
             f"`hermes auth priority {PROVIDER_NAME} <label> 0`), or set ANTIGRAVITY_ACCOUNT=<label>."
         )
-    if marked != active.label:
+    if marker[0] != active.label or marker[1] != registered:
         try:
-            _write_selected(active.label)
+            _write_marker(active.label, registered)
         except OSError:
             logger.warning("Could not record the selected Antigravity account; serving the priority-0 row.")
     return active
@@ -306,7 +322,7 @@ def confirm_selected(label: str) -> Account:
         raise AccountError(
             f'"{label}" is not at priority 0. Move it first: hermes auth priority {PROVIDER_NAME} {label} 0'
         )
-    _write_selected(label)
+    _write_marker(label, {a.label for a in list_accounts()})
     return active
 
 
@@ -395,8 +411,10 @@ def register_account(label: str) -> tuple[Account, bool]:
     ensure_account_home(label)
     if label in existing:
         return Account(label), False
-    if existing and read_selected() not in existing:
-        _clear_selected()  # a stale selection must not vouch for a re-added label
+    marker = _read_marker()
+    if existing and (marker is None or marker[1] - set(existing)):
+        _clear_selected()  # a pending removal must not be cleared by re-adding the label
+        marker = None
     from agent.credential_pool import AUTH_TYPE_API_KEY, PooledCredential, load_pool
 
     pool = load_pool(PROVIDER_NAME)
@@ -413,5 +431,7 @@ def register_account(label: str) -> tuple[Account, bool]:
         )
     )
     if not existing:
-        _write_selected(label)  # the first account is the user's explicit choice
+        _write_marker(label, {label})  # the first account is the user's explicit choice
+    elif marker is not None:
+        _write_marker(marker[0], marker[1] | {label})  # a new account is known, nobody else changes
     return Account(label), not existing

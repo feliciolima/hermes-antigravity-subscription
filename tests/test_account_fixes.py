@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import sys
@@ -55,7 +56,7 @@ def _remove(label):
 
 def _marker():
     path = accounts.accounts_root() / ".selected"
-    return path.read_text() if path.exists() else None
+    return json.loads(path.read_text()) if path.exists() else None
 
 
 # --- M1: a missing pool reader must not turn accounts off --------------------------------
@@ -142,16 +143,75 @@ def test_an_explicit_priority_switch_still_serves_at_once(acct_env):
     _add("a", "b")
     _switch("b")
     assert accounts.resolve_selected().label == "b"
-    assert _marker().strip() == "b"
+    assert _marker() == {"selected": "b", "known": ["a", "b"]}
     _remove("b")  # the active one goes: a must not be promoted
     with pytest.raises(accounts.SelectionRequired):
         accounts.resolve_selected()
 
 
-def test_removing_a_non_active_account_changes_nothing(acct_env):
+def test_removing_a_non_active_account_also_requires_a_selection(acct_env):
+    _add("a", "b")
+    _remove("b")  # a keeps priority 0, but an account is gone
+    with pytest.raises(accounts.SelectionRequired):
+        accounts.resolve_selected()
+    assert account_auth.auth_handler("refresh", _args(target="a")) is True
+    assert accounts.resolve_selected().label == "a"
+    assert _marker() == {"selected": "a", "known": ["a"]}
+
+
+def test_switch_to_b_then_remove_b_does_not_serve_a(acct_env):
+    _add("a", "b")
+    _switch("b")
+    assert accounts.resolve_selected().label == "b"
+    _remove("b")
+    assert accounts.get_active().label == "a"
+    with pytest.raises(accounts.SelectionRequired):
+        accounts.resolve_selected()
+
+
+def test_switch_then_remove_before_any_request_is_still_caught(acct_env):
+    _add("a", "b")
+    _switch("b")  # no request, status or add runs in between
+    _remove("b")
+    with pytest.raises(accounts.SelectionRequired):
+        accounts.resolve_selected()
+
+
+def test_adding_an_account_keeps_the_selection_and_the_served_account(acct_env):
+    _add("a", "b")
+    assert accounts.resolve_selected().label == "a"
+    _add("c")
+    assert accounts.resolve_selected().label == "a"
+    assert _marker() == {"selected": "a", "known": ["a", "b", "c"]}
+
+
+def test_an_account_added_after_the_selection_counts_when_it_is_removed(acct_env):
+    _add("a")
+    _add("c")  # no request in between
+    _remove("c")
+    with pytest.raises(accounts.SelectionRequired):
+        accounts.resolve_selected()
+
+
+def test_a_priority_switch_does_not_clear_a_pending_removal(acct_env):
+    _add("a", "b", "c")
+    _remove("c")
+    _switch("b")
+    with pytest.raises(accounts.SelectionRequired):
+        accounts.resolve_selected()
+    assert account_auth.auth_handler("refresh", _args(target="b")) is True
+    assert accounts.resolve_selected().label == "b"
+    assert _marker() == {"selected": "b", "known": ["a", "b"]}
+
+
+def test_the_session_override_serves_but_leaves_a_pending_removal_pending(acct_env, monkeypatch):
     _add("a", "b")
     _remove("b")
+    monkeypatch.setenv("ANTIGRAVITY_ACCOUNT", "a")
     assert accounts.resolve_selected().label == "a"
+    monkeypatch.delenv("ANTIGRAVITY_ACCOUNT")
+    with pytest.raises(accounts.SelectionRequired):
+        accounts.resolve_selected()
 
 
 def test_re_adding_the_removed_label_does_not_count_as_a_selection(acct_env):
@@ -172,12 +232,14 @@ def test_rows_without_a_marker_require_a_selection(acct_env):
 def test_the_marker_holds_a_label_only_atomically_with_mode_0600(acct_env):
     _add("alpha")
     path = accounts.accounts_root() / ".selected"
-    assert path.read_text() == "alpha\n"
+    assert json.loads(path.read_text()) == {"selected": "alpha", "known": ["alpha"]}
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert [p.name for p in accounts.accounts_root().iterdir() if p.name.startswith(".selected")] == [".selected"]
-    path.write_text("../../etc\n")  # a damaged marker is not a selection
-    with pytest.raises(accounts.SelectionRequired):
-        accounts.resolve_selected()
+    for damaged in ("../../etc\n", "{", '{"selected": "../x", "known": ["alpha"]}',
+                    '{"selected": "alpha", "known": ["alpha", "../x"]}', '{"selected": "alpha"}'):
+        path.write_text(damaged)  # a damaged marker is not a selection
+        with pytest.raises(accounts.SelectionRequired):
+            accounts.resolve_selected()
 
 
 def test_status_says_a_selection_is_required_and_marks_nobody(acct_env, capsys):
@@ -288,3 +350,19 @@ def test_a_new_accounts_dir_is_created_private(acct_env):
 
 def test_the_unscoped_token_path_helper_is_gone():
     assert not hasattr(client_mod.AntigravityClient, "_resolve_real_token_path")
+
+
+def test_a_row_that_reached_the_pool_without_the_plugin_is_known_after_one_request(acct_env):
+    from agent.credential_pool import AUTH_TYPE_API_KEY, PooledCredential, load_pool
+
+    _add("a")
+    load_pool(PROVIDER).add_entry(
+        PooledCredential(
+            provider=PROVIDER, id="hand01", label="hand", auth_type=AUTH_TYPE_API_KEY,
+            priority=1, source=accounts.ACCOUNT_SOURCE, access_token=accounts.PLACEHOLDER_TOKEN,
+        )
+    )
+    assert accounts.resolve_selected().label == "a"  # joins the known set here
+    _remove("hand")
+    with pytest.raises(accounts.SelectionRequired):
+        accounts.resolve_selected()
