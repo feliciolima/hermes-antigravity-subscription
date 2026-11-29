@@ -24,22 +24,36 @@ import accounts  # noqa: E402
 from acct_support import PROVIDER, plant_token, reset_plugin_caches  # noqa: E402
 
 
-def _bucket(window, remaining, reset="2026-12-03T15:22:00Z"):
-    return {"id": window, "name": window, "window": window, "remaining_fraction": remaining, "reset_time": reset}
+FULL = "1970-01-01T00:00:00Z"  # what agy reports as the reset of a group nobody has used (seen on all three accounts)
 
 
-def _groups(gemini_5h, gemini_weekly, claude_5h, claude_weekly, reset="2026-12-03T15:22:00Z"):
-    return [
-        {"name": "Gemini Models", "description": "g", "buckets": [_bucket("5h", gemini_5h, "2026-11-29T20:00:00Z"), _bucket("weekly", gemini_weekly, reset)]},
-        {"name": "Claude and GPT Models", "description": "c", "buckets": [_bucket("5h", claude_5h, "2026-11-29T20:00:00Z"), _bucket("weekly", claude_weekly, reset)]},
-    ]
+def _bucket(group, window, remaining, reset):
+    """A bucket in the shape agy prints: gemini-weekly / gemini-5h, 3p-weekly / 3p-5h."""
+    prefix = "gemini" if group == "gemini" else "3p"
+    name = "Weekly Limit Remaining" if window == "weekly" else "Five Hour Limit Remaining"
+    return {"id": f"{prefix}-{window}", "name": name, "window": window, "remaining_fraction": remaining, "reset_time": reset}
 
 
-# The three accounts of the screenshot: 13% left, Gemini weekly exhausted, 80% left (Claude/GPT values are made up).
+def _gemini(weekly, five_h=None, weekly_reset="2026-12-03T15:22:10Z", five_h_reset="2026-11-29T19:00:58Z"):
+    buckets = [_bucket("gemini", "weekly", weekly, weekly_reset)]
+    if five_h is not None:  # agy printed no 5h bucket for the exhausted account
+        buckets.append(_bucket("gemini", "5h", five_h, five_h_reset))
+    return {"name": "Gemini Models", "description": "g", "buckets": buckets}
+
+
+def _third_party(weekly=1, five_h=1, weekly_reset=FULL, five_h_reset=FULL):
+    return {
+        "name": "Claude and GPT models",
+        "description": "c",
+        "buckets": [_bucket("3p", "weekly", weekly, weekly_reset), _bucket("3p", "5h", five_h, five_h_reset)],
+    }
+
+
+# The three accounts of the screenshot, in the shape agy really printed for them.
 QUOTA = {
-    "felicioht4": _groups(0.60, 0.13, 0.90, 0.85),
-    "feliciorlima": _groups(0.40, 0.00, 0.70, 0.65),
-    "felicioht2": _groups(0.95, 0.80, 0.99, 0.97),
+    "felicioht4": [_gemini(0.141, 0.9986, "2026-12-03T11:23:50Z"), _third_party()],
+    "feliciorlima": [_gemini(0.0), _third_party()],
+    "felicioht2": [_gemini(0.80, 0.999, "2026-12-03T17:02:35Z"), _third_party()],
 }
 
 
@@ -75,10 +89,13 @@ def _picker_rows():
 def test_the_plugin_hands_core_every_window_of_every_group_for_every_account():
     accounts_by_label = _picker_rows()
     assert list(accounts_by_label) == list(QUOTA)
-    for label, account in accounts_by_label.items():
-        labels = [w["label"] for w in account["windows"]]
-        assert sorted(labels) == ["Claude/GPT (5h)", "Claude/GPT (Weekly)", "Gemini (5h)", "Gemini (Weekly)"], label
-        assert all(w["resets_at"] for w in account["windows"])
+    all_four = ["Claude/GPT (5h)", "Claude/GPT (Weekly)", "Gemini (5h)", "Gemini (Weekly)"]
+    for label in ("felicioht4", "felicioht2"):
+        assert sorted(w["label"] for w in accounts_by_label[label]["windows"]) == all_four, label
+    # agy printed no Gemini 5h bucket for the exhausted account: what it did not print cannot be listed
+    assert sorted(w["label"] for w in accounts_by_label["feliciorlima"]["windows"]) == [
+        "Claude/GPT (5h)", "Claude/GPT (Weekly)", "Gemini (Weekly)"]
+    assert all(w["resets_at"] for a in accounts_by_label.values() for w in a["windows"])
 
 
 def test_the_window_shape_is_the_one_core_carries_and_nothing_more_can_ride_along():
@@ -90,9 +107,9 @@ def test_the_window_shape_is_the_one_core_carries_and_nothing_more_can_ride_alon
 
 def test_the_numbers_match_what_hermes_auth_status_shows_for_the_same_windows():
     wire = {w["label"]: w for w in _picker_rows()["felicioht4"]["windows"]}
-    assert round(wire["Gemini (Weekly)"]["used_percent"]) == 87  # 13% left
-    assert round(wire["Gemini (5h)"]["used_percent"]) == 40
-    assert round(wire["Claude/GPT (Weekly)"]["used_percent"]) == 15
+    assert wire["Gemini (Weekly)"]["used_percent"] == pytest.approx(85.9, abs=0.1)  # 14% left
+    assert wire["Gemini (5h)"]["used_percent"] == pytest.approx(0.14, abs=0.1)
+    assert wire["Claude/GPT (Weekly)"]["used_percent"] == 0
 
 
 def _tightest(account):
@@ -102,24 +119,149 @@ def _tightest(account):
 
 def test_the_one_line_per_account_of_the_screenshot_is_the_tightest_window():
     rows = _picker_rows()
-    assert _tightest(rows["felicioht4"])["label"] == "Gemini (Weekly)"  # "Gemini (Weekly): 13% left"
-    assert round(100 - _tightest(rows["felicioht4"])["used_percent"]) == 13
+    assert _tightest(rows["felicioht4"])["label"] == "Gemini (Weekly)"  # "Gemini (Weekly): 13-14% left"
+    assert round(100 - _tightest(rows["felicioht4"])["used_percent"]) == 14
     assert _tightest(rows["felicioht2"])["label"] == "Gemini (Weekly)"  # "Gemini (Weekly): 80% left"
     assert round(100 - _tightest(rows["felicioht2"])["used_percent"]) == 80
 
 
-def test_today_one_exhausted_group_marks_the_whole_account_limited():
-    """Characterization, not an endorsement.
+# --- the quota groups are independent: an exhausted group limits the account only if every group is --------
+#
+# Evidence (agy /usage on the three live accounts, read once, no model request): the JSON has one entry per
+# group, each with its OWN buckets and ids (gemini-weekly, gemini-5h; 3p-weekly, 3p-5h) and its own
+# remaining_fraction. feliciorlima: gemini-weekly 0, 3p-weekly and 3p-5h 1. A Gemini model on that account
+# answered "Individual quota reached" while the Claude/GPT group was full.
 
-    Every window the plugin emits has core's default scope "account" ("exhausting this window exhausts the whole
-    login", agent/account_usage.py AccountUsageWindow), so core calls the account limited and the tooltip says
-    "Limited until <reset>" for it, although in this fixture the Claude/GPT group still has quota. Whether
-    Antigravity's Gemini and Claude/GPT quotas are independent is UNVERIFIED here (no real /usage was read);
-    if they are, "model" scope would be the honest one for a group that is not the only one.
-    """
+
+def test_one_exhausted_group_does_not_limit_the_account_and_the_exhausted_window_is_shown():
+    account = _picker_rows()["feliciorlima"]
+    assert account["state"] == "ready"  # not "limited": the Claude/GPT group still has all its quota
+    assert account["resets_at"] is None  # so no "Limited until <date>"
+    exhausted = _tightest(account)
+    assert exhausted["label"] == "Gemini (Weekly)" and exhausted["used_percent"] == 100  # never hidden: "0% left"
+    assert {w["scope"] for w in account["windows"]} == {"model"}
+
+
+def test_the_other_accounts_are_unchanged():
     rows = _picker_rows()
-    limited = rows["feliciorlima"]
-    assert limited["state"] == "limited"
-    assert limited["resets_at"].startswith("2026-12-03")
-    assert {w["scope"] for w in limited["windows"]} == {"account"}
     assert rows["felicioht4"]["state"] == "ready" and rows["felicioht2"]["state"] == "ready"
+    assert rows["felicioht4"]["resets_at"] is None and rows["felicioht2"]["resets_at"] is None
+
+
+def _snapshot(groups, account=True):
+    """The plugin's own conversion, without core: groups as agy prints them."""
+    import usage
+
+    parsed = usage.parse_agy_usage({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": groups}}})
+    return usage.to_account_usage_snapshot(parsed, account=accounts.Account("x") if account else None, identity=False)
+
+
+def _scopes(snapshot):
+    return {w.label: w.scope for w in snapshot.windows}
+
+
+def test_every_group_exhausted_limits_the_account_until_the_earliest_group_recovers():
+    """The groups are independent, so the login is usable again when the FIRST group reopens.
+
+    Core takes the LATEST reset among an account's exhausted account-scoped windows, so only the earliest-recovering
+    group's windows are account-scoped; the others are model-scoped and the date core prints is the right one.
+    """
+    snap = _snapshot([
+        _gemini(0.0, 0.5, weekly_reset="2026-12-03T15:22:10Z"),
+        _third_party(weekly=0.0, five_h=0.4, weekly_reset="2026-12-01T09:00:00Z", five_h_reset="2026-11-29T20:00:00Z"),
+    ])
+    assert _scopes(snap) == {
+        "Gemini (Weekly)": "model", "Gemini (5h)": "model",
+        "Claude/GPT (Weekly)": "account", "Claude/GPT (5h)": "account",
+    }
+    assert len(snap.windows) == 4  # nothing is hidden
+
+
+def test_core_calls_that_account_limited_until_the_earliest_recovery(monkeypatch):
+    monkeypatch.setenv(
+        "FAKE_AGY_USAGE_GROUPS",
+        json.dumps({**QUOTA, "feliciorlima": [
+            _gemini(0.0, 0.5, weekly_reset="2026-12-03T15:22:10Z"),
+            _third_party(weekly=0.0, five_h=0.4, weekly_reset="2026-12-01T09:00:00Z", five_h_reset="2026-11-29T20:00:00Z"),
+        ]}),
+    )
+    account = _picker_rows()["feliciorlima"]
+    assert account["state"] == "limited"
+    assert account["resets_at"].startswith("2026-12-01T09:00")  # not Dec 3: Claude/GPT is back first
+
+
+def test_an_exhausted_five_hour_window_alone_exhausts_its_group():
+    snap = _snapshot([_gemini(0.7, 0.0, five_h_reset="2026-11-29T19:00:00Z"), _third_party()])
+    assert set(_scopes(snap).values()) == {"model"}  # the other group still has quota: not the whole login
+
+
+def test_a_group_with_quota_left_never_makes_the_account_limited():
+    snap = _snapshot([_gemini(0.3, 0.2), _third_party(weekly=0.6, five_h=0.1)])
+    assert set(_scopes(snap).values()) == {"model"}
+
+
+def test_a_single_group_account_that_is_exhausted_is_limited():
+    snap = _snapshot([_gemini(0.0, 0.5)])
+    assert _scopes(snap) == {"Gemini (Weekly)": "account", "Gemini (5h)": "account"}
+
+
+def test_a_single_group_account_with_quota_left_is_not_limited():
+    snap = _snapshot([_gemini(0.4, 0.9)])
+    assert set(_scopes(snap).values()) == {"model"}
+
+
+def test_when_no_exhausted_group_has_a_known_reset_every_exhausted_window_stays_account_scoped():
+    snap = _snapshot([
+        _gemini(0.0, weekly_reset=""),
+        _third_party(weekly=0.0, five_h=1, weekly_reset="1970-01-01T00:00:00Z"),
+    ])
+    assert {w.label: w.scope for w in snap.windows if w.used_percent >= 100} == {
+        "Gemini (Weekly)": "account", "Claude/GPT (Weekly)": "account"}  # "Limited" without a date, as before
+
+
+def test_a_known_recovery_wins_over_an_unknown_one():
+    snap = _snapshot([
+        _gemini(0.0, weekly_reset=""),  # unknown
+        _third_party(weekly=0.0, weekly_reset="2026-12-02T00:00:00Z"),
+    ])
+    scopes = _scopes(snap)
+    assert scopes["Claude/GPT (Weekly)"] == "account" and scopes["Gemini (Weekly)"] == "model"
+
+
+def test_no_window_is_ever_dropped_or_changed_by_the_scope_rule():
+    for groups in (
+        [_gemini(0.0), _third_party()],
+        [_gemini(0.0, 0.0), _third_party(0.0, 0.0, "2026-12-02T00:00:00Z", "2026-11-29T20:00:00Z")],
+        [_gemini(0.3, 0.2)],
+    ):
+        snap = _snapshot(groups)
+        assert len(snap.windows) == sum(len(g["buckets"]) for g in groups)
+        for window, bucket in zip(snap.windows, [b for g in groups for b in g["buckets"]]):
+            assert window.used_percent == pytest.approx((1 - bucket["remaining_fraction"]) * 100)
+
+
+def test_the_slash_usage_text_and_auth_status_are_unchanged_by_the_scope_rule(capsys):
+    """/usage and `hermes auth status` read the parsed groups, not the scope, so they list every window of every group."""
+    import usage
+
+    parsed = usage.parse_agy_usage({"command": {"data": {"groups": QUOTA["feliciorlima"]}}})
+    text = usage.render_usage_text(parsed)
+    assert "Gemini Models" in text and "Claude and GPT models" in text
+    assert text.count("%") >= 3  # the exhausted Gemini weekly window and both Claude/GPT windows
+    import account_auth
+    import types
+
+    account_auth.auth_handler("status", types.SimpleNamespace(provider=PROVIDER))
+    out = capsys.readouterr().out
+    row = next(ln for ln in out.splitlines() if ln.split() and ln.split()[0] == "feliciorlima")
+    assert "Gemini Models" in row and "Claude and GPT models" in row and "0% left" in row
+
+
+def test_a_group_recovers_only_when_all_its_exhausted_windows_have_reopened():
+    """Gemini's 5h window reopens tonight but its weekly one on Dec 3: the group is back on Dec 3, not tonight."""
+    snap = _snapshot([
+        _gemini(0.0, 0.0, weekly_reset="2026-12-03T15:22:10Z", five_h_reset="2026-11-29T19:00:00Z"),
+        _third_party(weekly=0.0, weekly_reset="2026-12-01T09:00:00Z"),
+    ])
+    scopes = _scopes(snap)
+    assert scopes["Claude/GPT (Weekly)"] == "account" and scopes["Gemini (Weekly)"] == "model"  # Dec 1 is first

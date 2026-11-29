@@ -444,6 +444,48 @@ def _window_label(group_name: str, window: str) -> str:
     return f"{prefix} ({w_label})"
 
 
+# agy prints this as the reset of a group nobody has used ("no reset pending"), never a real reset.
+_NO_RESET_BEFORE = datetime(2000, 1, 1, tzinfo=timezone.utc)
+
+
+def _group_exhausted(group: UsageGroup) -> bool:
+    """A group cannot serve once any of its windows (5h or weekly) is used up."""
+    return any(b.remaining_fraction <= 0.0 for b in group.buckets)
+
+
+def _group_recovery(group: UsageGroup) -> datetime | None:
+    """When the group serves again: the latest reset among its exhausted windows; None if one is unknown."""
+    resets = []
+    for bucket in group.buckets:
+        if bucket.remaining_fraction > 0.0:
+            continue
+        if bucket.reset_at is None or bucket.reset_at < _NO_RESET_BEFORE:
+            return None
+        resets.append(bucket.reset_at)
+    return max(resets) if resets else None
+
+
+def _account_scoped_groups(groups: tuple[UsageGroup, ...]) -> set[int]:
+    """Indexes of the groups whose windows may mark the whole login as out of quota (scope "account").
+
+    Antigravity's quota groups (Gemini; Claude and GPT) are independent: agy's /usage lists each with its own
+    buckets, and an exhausted Gemini window does not stop a Claude model. Core reads scope "account" as "this
+    window exhausts the whole login" and shows "Limited until <date>" for it, so a group's windows are
+    "account"-scoped only when EVERY group is exhausted, and then only the group that recovers first: core takes
+    the latest reset among an account's exhausted account-scoped windows, and with independent groups the login
+    is usable again when the first one reopens. If no exhausted group has a known recovery, all of them stay
+    account-scoped ("Limited" without a date). Every other window is "model": it caps one family only.
+    """
+    live = [(i, g) for i, g in enumerate(groups) if g.buckets]
+    if not live or not all(_group_exhausted(g) for _, g in live):
+        return set()
+    known = [(rec, i) for i, g in live if (rec := _group_recovery(g)) is not None]
+    if not known:
+        return {i for i, _ in live}
+    earliest = min(rec for rec, _ in known)
+    return {i for rec, i in known if rec == earliest}
+
+
 def to_account_usage_snapshot(
     usage: SubscriptionUsage, account: Any = None, *, identity: bool = True
 ) -> AccountUsageSnapshot:
@@ -455,7 +497,9 @@ def to_account_usage_snapshot(
     which would put it in a slot the picker never reads.
     """
     windows: list[AccountUsageWindow] = []
-    for group in usage.groups:
+    account_scoped = _account_scoped_groups(usage.groups)
+    for index, group in enumerate(usage.groups):
+        scope = "account" if index in account_scoped else "model"
         for bucket in group.buckets:
             used_percent = max(0.0, min(100.0, (1.0 - bucket.remaining_fraction) * 100.0))
             label = _window_label(group.name, bucket.window)
@@ -464,6 +508,7 @@ def to_account_usage_snapshot(
                     label=label,
                     used_percent=used_percent,
                     reset_at=bucket.reset_at,
+                    scope=scope,
                 )
             )
 
