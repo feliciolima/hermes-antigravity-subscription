@@ -265,3 +265,26 @@ def test_a_group_recovers_only_when_all_its_exhausted_windows_have_reopened():
     ])
     scopes = _scopes(snap)
     assert scopes["Claude/GPT (Weekly)"] == "account" and scopes["Gemini (Weekly)"] == "model"  # Dec 1 is first
+
+
+def _bucketless(name="Claude and GPT models"):
+    return {"name": name, "description": "c", "buckets": []}
+
+
+def test_a_group_with_no_buckets_is_not_a_group_with_quota():
+    """An empty group says nothing about quota, so an exhausted group next to it still limits the login."""
+    snap = _snapshot([_gemini(0.0, 0.5), _bucketless()])
+    assert set(_scopes(snap).values()) == {"account"} and len(snap.windows) == 2
+
+
+def test_core_calls_an_account_limited_when_its_only_group_with_buckets_is_exhausted(monkeypatch):
+    monkeypatch.setenv(
+        "FAKE_AGY_USAGE_GROUPS", json.dumps({**QUOTA, "feliciorlima": [_gemini(0.0), _bucketless()]})
+    )
+    account = _picker_rows()["feliciorlima"]
+    assert account["state"] == "limited" and account["resets_at"].startswith("2026-12-03")
+
+
+def test_an_account_whose_groups_all_lack_buckets_gets_no_windows_and_no_scope():
+    snap = _snapshot([_bucketless("Gemini Models"), _bucketless()])
+    assert snap.windows == ()
