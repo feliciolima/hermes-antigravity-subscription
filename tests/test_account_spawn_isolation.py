@@ -302,3 +302,47 @@ def test_a_live_worker_of_one_account_is_terminated_when_the_client_moves_to_ano
     spawns = _wait_for_spawns(acct_env, 2)
     second.terminate()
     assert [x["TOKEN"] for x in spawns] == ["a", "b"], acct_env.agy_calls()
+
+
+# --- review T1: a one-shot of account A in flight must keep A's HOME until it ends ----------------------
+
+
+def test_a_request_for_another_account_fails_closed_while_a_one_shot_of_the_first_is_still_running(acct_env, made, monkeypatch):
+    """The rebind recreates the isolated HOME at the same path, so rebinding under a live A process would leave it
+    running in a HOME that holds B's token link: a process of A serving B. The client must refuse instead."""
+    monkeypatch.setenv("FAKE_AGY_HOLD", "30")
+    _signed_in("a", "b")
+    c = _client(made)
+    assert c._account.label == "a"
+    stream = c._run_oneshot_completion(
+        model="gemini-3.8-flash", effort=None, messages=MESSAGES, timeout=60, tools=None, tool_choice=None, stream=True
+    )
+    assert _wait_for_spawns(acct_env, 1)
+    running = c._active_processes - {c._worker_proc}
+    assert len(running) == 1
+    (proc_a,) = running
+    a_token = accounts.token_path(accounts.Account("a")).resolve()
+    with pytest.raises(RuntimeError, match="busy"):
+        c.chat.completions.create(model="gemini-3.8-flash@b", messages=MESSAGES)
+    # nothing moved: still bound to a, a's process alive, its HOME still holds a's token link, no process for b
+    assert c._account.label == "a" and proc_a.poll() is None
+    links = [p for p in c._isolated_gemini_dir.iterdir() if p.is_symlink()]
+    assert len(links) == 1 and links[0].resolve() == a_token
+    assert [x["TOKEN"] for x in acct_env.agy_calls() if "--model" in x["argv"]] == ["a"]
+    del stream
+
+
+# --- review T2: a malformed account id is an error, never served by the default account ---------------------
+
+
+@pytest.mark.parametrize("model", ["gemini-3.8-flash@", "@a", "a-flash@a@b", "a-flash@../x", "a-flash@.", "a-flash@a b"])
+def test_a_malformed_account_id_is_never_served_by_the_default_account(acct_env, made, model):
+    _signed_in("a", "b")
+    with pytest.raises(accounts.InvalidModelAccount):
+        accounts.resolve_request(model)
+    c = _client(made)
+    with pytest.raises(accounts.InvalidModelAccount) as err:
+        c.chat.completions.create(model=model, messages=MESSAGES)
+    assert "unknown model" in str(err.value).lower()
+    assert [x for x in acct_env.agy_calls() if "--model" in x["argv"]] == []  # 0 spawns, not even for the default
+    assert c._account.label == "a" and c._worker_proc is None  # and the client did not move

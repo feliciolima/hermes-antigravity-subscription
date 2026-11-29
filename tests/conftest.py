@@ -94,6 +94,9 @@ _FAKE_AGY = textwrap.dedent(
         if os.environ.get("FAKE_AGY_STDERR_EXTRA"):
             print(os.environ["FAKE_AGY_STDERR_EXTRA"], file=sys.stderr)
         sys.exit(3)
+    if os.environ.get("FAKE_AGY_HOLD") and "--model" in args:
+        __import__("time").sleep(float(os.environ["FAKE_AGY_HOLD"]))  # a one-shot that is still running
+        sys.exit(0)
     if os.environ.get("FAKE_AGY_LINGER") and "--input-format" in args:
         sys.stdin.read()  # a worker that stays alive until it is terminated or its stdin closes
         sys.exit(0)
