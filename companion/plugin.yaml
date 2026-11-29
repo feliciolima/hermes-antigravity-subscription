@@ -1,0 +1,14 @@
+name: antigravity-accounts
+manifest_version: 2
+version: "1.0.0"
+kind: standalone
+description: "Adds the /antigravity slash command (list accounts, use <label>) for the antigravity-subscription-directsdk provider plugin. It holds no logic of its own: it forwards to the provider plugin (1.0.35+multi.2 or later), which keeps the fail-closed account rules and the selection lock."
+author: "soyelmismo"
+license: MIT
+homepage: https://github.com/feliciolima/hermes-antigravity-subscription
+platforms:
+  - linux
+  - macos
+  - windows
+requires_hermes: ">=0.21.4"
+capabilities: []

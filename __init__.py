@@ -248,6 +248,15 @@ class AntigravitySubscriptionDirectSDKProfile(ProviderProfile):
             model=model,
         )
 
+    def accounts_command(self, raw_args: str = "") -> str:
+        """Text of ``/antigravity list|use <label>`` (the companion plugin registers the slash command)."""
+        try:
+            from .account_command import handle
+        except ImportError:
+            from account_command import handle
+
+        return handle(raw_args)
+
     def fetch_account_usage(
         self,
         *,
@@ -258,10 +267,16 @@ class AntigravitySubscriptionDirectSDKProfile(ProviderProfile):
     ) -> Any:
         """Fetch subscription quota snapshot for /usage, status bar, and desktop."""
         try:
-            from .usage import get_account_usage_snapshot
+            from .accounts import label_for_placeholder
+            from .usage import get_account_usage_snapshot, get_row_usage_snapshot
         except ImportError:
-            from usage import get_account_usage_snapshot
+            from accounts import label_for_placeholder
+            from usage import get_account_usage_snapshot, get_row_usage_snapshot
 
+        # Core calls this once per pool row with that row's token; the token names the account.
+        label = label_for_placeholder(api_key)
+        if label is not None:
+            return get_row_usage_snapshot(label, force_refresh=force_refresh)
         return get_account_usage_snapshot(force_refresh=force_refresh)
 
 

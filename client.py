@@ -45,6 +45,7 @@ try:
         is_authenticated,
         read_media_rules,
         reap_orphaned_plugin_workers,
+        redact_agy_text,
         register_tracked_process,
         resolve_agy_command,
         resolve_real_token_path,
@@ -92,6 +93,7 @@ except ImportError:
         is_authenticated,
         read_media_rules,
         reap_orphaned_plugin_workers,
+        redact_agy_text,
         register_tracked_process,
         resolve_agy_command,
         resolve_real_token_path,
@@ -596,7 +598,11 @@ class AntigravityClient:
 
     @staticmethod
     def _worker_exited_early(proc: subprocess.Popen, model: str) -> RuntimeError:
-        """The error for a worker that ended before it read the prompt, with agy's own stderr."""
+        """The error for a worker that ended before it read the prompt.
+
+        agy's stderr can hold HOME paths and a sign-in URL: the redacted tail goes to the log and the
+        error carries a short sanitized reason only.
+        """
         code = proc.poll()
         if code is None:
             with contextlib.suppress(Exception):
@@ -605,10 +611,16 @@ class AntigravityClient:
         tail = ""
         if drainer is not None:
             with contextlib.suppress(Exception):
-                tail = drainer.get_tail().strip()[-600:]
+                tail = drainer.get_tail().strip()
+        if tail:
+            logger.warning(
+                "agy worker for model %s exited before reading the prompt (exit code %s); stderr tail (redacted): %s",
+                model, code, redact_agy_text(tail, limit=600),
+            )
+        reason = redact_agy_text(tail)
         return RuntimeError(
             f"Antigravity worker for model {model} exited before reading the prompt (exit code {code})"
-            + (f": {tail}" if tail else ".")
+            + (f": {reason}" if reason else ".")
         )
 
     def _setup_home(self) -> tuple[Path, Path]:
@@ -1438,8 +1450,11 @@ class AntigravityClient:
                         proc.stdin.write(json.dumps(event_msg) + "\n")
                         proc.stdin.flush()
                     except (BrokenPipeError, OSError) as exc:
-                        # Two fresh workers in a row ended before reading the prompt: not transient.
-                        # A raw BrokenPipeError reads as a dropped connection to Hermes, which retries it.
+                        # The worker ended before reading the prompt, again after one respawn (the first
+                        # write may have gone to a reused worker, so one fresh death is enough to get
+                        # here): not retried, since a start-up failure repeats. agy's stderr is in the
+                        # message (redacted). A raw BrokenPipeError reads as a dropped connection to
+                        # Hermes, which would retry it.
                         self._raise_if_cancelled()
                         raise self._worker_exited_early(proc, resolved_model) from exc
 

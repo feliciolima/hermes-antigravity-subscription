@@ -45,6 +45,13 @@ Reported by the operator unless marked "checked here".
 - **Quota right after a sign-in.** The first `hermes auth status` of a fresh account showed "quota unavailable" once and real values on the next run. The cause was not investigated (UNVERIFIED; a cold first `/usage` call is one candidate). `status` makes one attempt per account and does not retry: run it again before suspecting the account.
 - **Unknown model ids.** `hermes -z ... --provider antigravity-subscription-directsdk` without `-m` inherited the configured default model `gpt-6.2-sol`; agy got `--model gpt-6.2-sol`, every write to the worker ended in `BrokenPipeError`, and the CLI waited for its 180 s timeout. What real agy does with an unknown model id after a valid login is **not verified**: checked here with a throwaway HOME and no login, agy exits 1 with "authentication required" for a good and a bad model alike, so the auth check comes first and hides model validation. The plugin therefore no longer asks agy: a model id that is not in the account's `agy models` list (or the built-in table, or, when that list is unavailable, a `gemini-`/`claude-` family name) fails at once with `Unknown model "<id>" for Antigravity account "<label>"`, which Hermes classifies as a permanent model-not-found error. A worker that ends before reading the prompt twice in a row now fails with its exit code and agy's own stderr instead of a raw `BrokenPipeError`.
 
+## Hermes core
+
+| Core | Result |
+| :--- | :--- |
+| v0.23.4 | Phase 1 and the first acceptance. |
+| v0.23.5 (`a428f5344f`) | The whole suite runs against it with no failures (797 passed before the picker work; the count with it is in the pull request). The picker work reads these core paths, so re-check them after a core update: `agent/account_usage_cache.py` (`_identity_id_for`, `remember_account_usage`), `agent/account_usage.py` (`fetch_account_usage`, the plugin hook call), `hermes_cli/inventory.py` (`_pool_usage_accounts`), `hermes_cli/auth.py` (`write_credential_pool`), `agent/credential_pool_admin.py` (`move_entry`) and `agent/client_lifecycle.py` (the request-client slot). `tests/test_placeholder_migration.py` and `tests/test_account_usage_rows.py` run them. |
+
 ## When agy updates or something breaks
 
 1. **Detect.** Compare `agy --version` with the table. Check `~/.gemini/antigravity-cli/log/` and the Hermes log.

@@ -80,7 +80,13 @@ _FAKE_AGY = textwrap.dedent(
             sys.exit(int(os.environ.get("FAKE_AGY_EXIT", "0")))
     if "--model" in args and os.environ.get("FAKE_AGY_REJECT_MODEL") == args[args.index("--model") + 1]:
         print("fake-agy: model rejected: " + os.environ["FAKE_AGY_REJECT_MODEL"], file=sys.stderr)
+        if os.environ.get("FAKE_AGY_STDERR_EXTRA"):
+            print(os.environ["FAKE_AGY_STDERR_EXTRA"], file=sys.stderr)
         sys.exit(3)
+    if os.environ.get("FAKE_AGY_DIE_AFTER_PROMPT") and "--input-format" in args:
+        sys.stdin.readline()  # read the prompt, then fail without a result event
+        print(os.environ["FAKE_AGY_DIE_AFTER_PROMPT"], file=sys.stderr)
+        sys.exit(1)
     sys.exit(0)
     '''
 )

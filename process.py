@@ -125,6 +125,36 @@ def _no_window() -> dict[str, Any]:
     return {"creationflags": _CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 
+_PATH_STOP = r"""[^\s:;,'"()<>]"""
+_REDACT_RULES = (
+    (re.compile(r"https?://\S+", re.I), "<url>"),
+    (re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "<email>"),
+    # JWTs: the header starts "eyJ"; any of the dotted segments may be short.
+    (re.compile(r"\beyJ[\w-]{3,}(?:\.[\w-]*){0,2}"), "<token>"),
+    (re.compile(r"\b(?:ya29\.|1//|AIza|GOCSPX-)[\w./~+=-]*"), "<token>"),
+    # An absolute path (POSIX, ~/..., or a drive path). Directory names may contain spaces; the last
+    # element may not, so the text after the file name is kept.
+    (re.compile(r"""(?<![\w/.])(?:~|[A-Za-z]:[\\/]|/)(?:[^/\\\n:;,'"()<>]*[/\\])+""" + _PATH_STOP + "*"), "<path>"),
+    # A relative path: "./x", "../x", ".dotdir/x", or anything with two or more slashes.
+    (re.compile(r"(?<![\w/.<-])(?:\.{1,2}/|\.[\w-]+/)[\w.-]*(?:/[\w.-]*)*"), "<path>"),
+    (re.compile(r"(?<![\w/.<-])[\w.-]+(?:/[\w.-]+){2,}"), "<path>"),
+    (re.compile(r"\b[A-Za-z0-9_+/=-]{32,}\b"), "<token>"),
+)
+
+
+def redact_agy_text(text: object, limit: int = 240) -> str:
+    """A short, user-safe version of text agy printed (its stderr): no paths, URLs, addresses or tokens.
+
+    agy's stderr can name the isolated or account HOME and an OAuth sign-in URL. The result keeps the
+    readable reason, collapses whitespace and is at most ``limit`` characters.
+    """
+    out = str(text or "")
+    for pattern, replacement in _REDACT_RULES:
+        out = pattern.sub(replacement, out)
+    out = " ".join(out.split())
+    return out if len(out) <= limit else out[: limit - 3].rstrip() + "..."
+
+
 def _no_tty() -> dict[str, Any]:
     """Popen kwargs for a non-interactive agy probe: no stdin from, and no controlling tty of, the caller.
 

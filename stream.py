@@ -18,7 +18,7 @@ from typing import Any, Generator, Iterator, NamedTuple
 
 try:
     from .custom_agent import note_custom_agent_rejection
-    from .process import _check_early_quota_error
+    from .process import _check_early_quota_error, redact_agy_text
     from .prompt import (
         _TOOL_CALL_CLOSE,
         _canonical_tool_call_arguments,
@@ -34,7 +34,7 @@ try:
     )
 except ImportError:
     from custom_agent import note_custom_agent_rejection
-    from process import _check_early_quota_error
+    from process import _check_early_quota_error, redact_agy_text
     from prompt import (
         _TOOL_CALL_CLOSE,
         _canonical_tool_call_arguments,
@@ -831,6 +831,21 @@ class AntigravityStream(Iterator[Any]):
             return "no result event, process still alive" + suffix
         return f"no result event, process exited with return code {process_exit}" + suffix
 
+    @staticmethod
+    def _user_failure_detail(error_msg: Any, stderr_out: str, fallback: str) -> str:
+        """The reason shown to the user: agy's own reported ``error`` as is, else a sanitized stderr line.
+
+        Raw stderr can name the isolated or account HOME and an OAuth sign-in URL, so the user-facing
+        text is redacted and short; the redacted tail (longer) goes to the log.
+        """
+        if error_msg:
+            return str(error_msg)
+        tail = (stderr_out or "").strip()
+        if not tail:
+            return fallback
+        logger.warning("agy exited without a result; stderr tail (redacted): %s", redact_agy_text(tail, limit=600))
+        return redact_agy_text(tail) or fallback
+
     def _get_stderr_tail(self) -> str:
         """Retrieve bounded stderr tail from the drainer, or fall back to direct read."""
         drainer = getattr(self.proc, "_stderr_drainer", None)
@@ -1582,9 +1597,13 @@ class AntigravityStream(Iterator[Any]):
                         raise RuntimeError(f"Antigravity model error: {quota_err}")
                     err_detail = error_msg or stderr_out.strip() or f"Process exited with return code {returncode}"
                     # An agy that refuses the spawn says so on stderr and
-                    # exits (3) without a result event.
+                    # exits (3) without a result event. The match needs the raw text;
+                    # the user-facing error gets the sanitized one.
                     self._note_agent_rejection(err_detail)
-                    raise RuntimeError(f"Antigravity execution failed: {err_detail}")
+                    raise RuntimeError(
+                        f"Antigravity execution failed: "
+                        f"{self._user_failure_detail(error_msg, stderr_out, f'Process exited with return code {returncode}')}"
+                    )
 
                 # Precedence: this positive-evidence raise comes AFTER the
                 # quota and exit-code checks above because those are the more
@@ -1651,7 +1670,10 @@ class AntigravityStream(Iterator[Any]):
                     stderr_out = self._get_stderr_tail()
                     err_detail = error_msg or stderr_out.strip() or f"worker process exited with return code {worker_exit}"
                     self._note_agent_rejection(err_detail)
-                    raise RuntimeError(f"Antigravity execution failed: {err_detail}")
+                    raise RuntimeError(
+                        f"Antigravity execution failed: "
+                        f"{self._user_failure_detail(error_msg, stderr_out, f'worker process exited with return code {worker_exit}')}"
+                    )
 
                 # Positive-evidence verdict, placed AFTER the quota and
                 # exit-code checks (the more specific signals) and BEFORE the

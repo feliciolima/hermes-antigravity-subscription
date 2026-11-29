@@ -189,15 +189,26 @@ class UnknownModelError(ValueError):
 
     code = "unknown_model"
 
-    def __init__(self, model: str, account_label: str | None, available: list[str]) -> None:
+    def __init__(
+        self, model: str, account_label: str | None, available: list[str], live: bool = True
+    ) -> None:
         who = f'Antigravity account "{account_label}"' if account_label else "the default Antigravity login"
         shown = ", ".join(available[:12]) + (", ..." if len(available) > 12 else "")
-        super().__init__(
-            f'Unknown model "{model}" for {who}: it is not in that login\'s model list'
-            f"{f' ({shown})' if shown else ''}. Pass -m with one of those."
-        )
+        if live:
+            message = (
+                f'Unknown model "{model}" for {who}: it is not in that login\'s model list'
+                f"{f' ({shown})' if shown else ''}. Pass -m with one of those."
+            )
+        else:
+            message = (
+                f'Unknown model "{model}": it is not a known Antigravity model (built-in list'
+                f"{f': {shown}' if shown else ''}) and the model list of {who} could not be read. "
+                "Pass -m with one of those."
+            )
+        super().__init__(message)
         self.model = model
         self.account_label = account_label
+        self.live = live
 
 
 def split_effort_suffix(model: str) -> tuple[str, str | None]:
@@ -465,7 +476,8 @@ def resolve_model_and_effort(
     if catalog is None:
         catalog = load_catalog(only_if_stale=True, account=scope)
 
-    m = resolve_model_alias(raw_model, catalog)
+    # agy ids are lower case; fold the case here so a list and no list treat "Gemini-3.8-Flash" alike.
+    m = resolve_model_alias(raw_model, catalog).lower()
 
     base_model, suffix_effort = split_effort_suffix(m)
     supported = model_efforts(base_model, refresh=False, account=scope)
@@ -473,7 +485,7 @@ def resolve_model_and_effort(
         # The warm snapshot predates this model: agy may have added the family.
         load_catalog(only_if_stale=True, max_age=_CATALOG_UNKNOWN_REPROBE_SECONDS, account=scope)
         base_model, suffix_effort = split_effort_suffix(
-            resolve_model_alias(raw_model, _cached_catalog(account=scope))
+            resolve_model_alias(raw_model, _cached_catalog(account=scope)).lower()
         )
         supported = model_efforts(base_model, refresh=False, account=scope)
     if supported is None:
@@ -486,6 +498,7 @@ def resolve_model_and_effort(
                 raw_model,
                 getattr(scope, "label", None),
                 sorted(live) if live else sorted(_KNOWN_EFFORTS),
+                live=bool(live),
             )
         supported = _heuristic_efforts(base_model, suffix_effort is not None)
     if not supported:

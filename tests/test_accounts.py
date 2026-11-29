@@ -155,7 +155,7 @@ def test_register_account_adds_one_private_row_without_secrets(acct_env):
 
     rows = load_pool(PROVIDER).entries()
     assert [r.label for r in rows] == ["alpha", "beta"]
-    assert all(r.access_token == PROVIDER for r in rows)  # placeholder, never a credential
+    assert all(r.access_token == f"{PROVIDER}:{r.label}" for r in rows)  # own placeholder, never a credential
     assert not any("mail" in k for r in rows for k in r.extra)
 
 
