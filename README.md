@@ -332,6 +332,7 @@ hermes auth list antigravity-subscription-directsdk                  # accounts,
 hermes auth status antigravity-subscription-directsdk                # sign-in state and quota per account
 hermes auth priority antigravity-subscription-directsdk second 0     # switch: this account now serves
 hermes auth remove antigravity-subscription-directsdk second         # unregister (the sign-in directory stays)
+hermes auth refresh antigravity-subscription-directsdk second        # choose the serving account after removing the active one
 ANTIGRAVITY_ACCOUNT=second hermes chat ...                           # this session only; the stored choice is unchanged
 ```
 
@@ -339,24 +340,34 @@ ANTIGRAVITY_ACCOUNT=second hermes chat ...                           # this sess
 
 1. `ANTIGRAVITY_CONFIG_DIR` set: upstream behaviour, the explicit directory wins and accounts are ignored (one warning is logged).
 2. `ANTIGRAVITY_ACCOUNT=<label>`: that registered account, or an error if it is not registered.
-3. The credential pool's priority-0 row (`hermes auth priority ... <label> 0` moves an account there). The first account you add is active; later ones are not until you switch.
+3. The credential pool's priority-0 row, if you chose it (`hermes auth priority ... <label> 0` moves an account there). The first account you add is active; later ones are not until you switch. See "Removing the active account" below.
 4. No account registered: upstream single-account behaviour, byte for byte.
+
+**Removing the active account.** Hermes renumbers the pool when a row is removed, so the next account becomes priority 0 and `hermes auth list` puts its `←` on it. The plugin does not serve it: nobody chose it. Requests (and new clients) fail with `No Antigravity account is selected` until you choose one explicitly, in either way:
+
+- `hermes auth refresh antigravity-subscription-directsdk <label>` records `<label>` as the selected account. It must already be at priority 0 (move it first with `hermes auth priority ... <label> 0`); otherwise the command says so and changes nothing.
+- `ANTIGRAVITY_ACCOUNT=<label>` for one session.
+
+The plugin keeps one small file for this, `<accounts dir>/.selected`: the selected label only, mode `0600`, replaced atomically. `hermes auth priority ... <label> 0` on a registered account is a choice and serves at once; the file follows it the next time a request, `hermes auth status` or `hermes auth add` runs. `hermes auth status` shows the real state (no `active` mark while a selection is required); `hermes auth list` only shows pool order. Re-adding a removed label does not count as a choice. With one account, or none, nothing changes: removing the only account returns to upstream single-account behaviour. Known gap: if you switch to account B and remove B before any request, status or add has seen the switch, the earlier account A is served without a new choice.
+
+If the first pool row is not an Antigravity account (a hand-added row), no account is active and requests fail until you move one to the top.
 
 **Fail closed.** With at least one account registered, a request is served by the selected account's own sign-in or it fails with a clear error. It is never served by another registered account, by the host's default `agy` login (`~/.gemini`), by `/root`, or by a keyring session:
 
 - the token is looked up only inside the account's own directory;
 - `agy` always runs with `SSH_CONNECTION` set (file token storage, no keyring), without a D-Bus address, with auto-update off, in a throwaway HOME that links only that account's token. This holds for the client, `/usage`, the `agy models` probe, the version probe and sign-in;
 - the model catalog, the quota snapshot and the client are bound to the account: one is never reused for another. A client binds its account when it is created; a later switch affects clients created afterwards. Whether a running Hermes process (a gateway, for example) creates a new client for its next session is Hermes' behaviour, not verified here: restart the process to be sure. One process serves one selection at a time.
-- an unknown label, an unreadable credential pool or a selected account without a token raises an error; nothing falls back.
+- an unknown label, an unreadable credential pool, a Hermes whose pool reader (`hermes_cli.auth.read_credential_pool`) is missing, or a selected account without a token raises an error; nothing falls back. Only a process where `hermes_cli` cannot be imported at all (not running under Hermes) has no accounts.
 
 **Where things live.**
 
 | What | Where |
 | :--- | :--- |
 | Account list and order | Hermes credential pool (`auth.json` under the Hermes home): a label and a placeholder token, never a credential. A profile with no rows of its own reads the global root's rows, as for any pooled provider. |
-| Sign-in of one account | `~/.agy-accounts/<label>/` (mode `0700`), written by `agy` itself. Override the parent with `ANTIGRAVITY_ACCOUNTS_DIR`. |
+| Sign-in of one account | `~/.agy-accounts/<label>/` (mode `0700`), written by `agy` itself. Override the parent with `ANTIGRAVITY_ACCOUNTS_DIR`. The plugin sets the mode only of directories it creates, never of an existing accounts directory, and refuses a symlinked accounts directory or account directory. |
+| Selected account | `~/.agy-accounts/.selected`: one label, mode `0600`. |
 
-The plugin never reads token contents, never copies a token, stores no e-mail address and never deletes an account directory. The directory is derived from the validated label (`[A-Za-z0-9._-]`, 1 to 64 characters, not starting with `.`); a `home` value in a pool row is ignored.
+The plugin never reads token contents, never copies a token, stores no e-mail address and never deletes an account directory. The directory is derived from the validated label (`[A-Za-z0-9._-]`, 1 to 64 characters, not starting with `.` or `-`); a `home` value in a pool row is ignored.
 
 **Sign-in.** `hermes auth add ... --label X` runs `agy -p "/usage" --output-format json` with the account directory as HOME and your terminal attached. It succeeds only if agy then leaves a token file in that directory; the exit code is not trusted, there is exactly one attempt, and a failure registers nothing. `agy` waits 60 seconds for the browser step and no way to extend that is confirmed: if it runs out, run the command again instead of looping. Where agy puts the token file after a real sign-in (the name `jetski-standalone-oauth-token` is the one observed in agy 1.5.19) is checked at the first real sign-in; if agy uses another name or place, the command fails and lists the file names it found.
 

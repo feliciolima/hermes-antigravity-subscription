@@ -594,10 +594,6 @@ class AntigravityClient:
         # silent abandoned turn and a silent busy one.
         self._worker_cpu_at_activity: dict[subprocess.Popen, float] = {}
 
-    @staticmethod
-    def _resolve_real_token_path() -> Path | None:
-        return resolve_real_token_path()
-
     def _setup_home(self) -> tuple[Path, Path]:
         """The client's isolated HOME, holding only the bound account's token in account mode."""
         if self._token_dir is None:

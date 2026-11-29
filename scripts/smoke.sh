@@ -31,7 +31,7 @@ for arg in "$@"; do
 done
 [ -n "$LABEL" ] || { echo "usage: smoke.sh <label> [--no-prompt]" >&2; exit 2; }
 case "$LABEL" in
-  *[!A-Za-z0-9._-]*|.*|"") echo "invalid account label" >&2; exit 2 ;;
+  *[!A-Za-z0-9._-]*|.*|-*|"") echo "invalid account label" >&2; exit 2 ;;
 esac
 [ "${#LABEL}" -le 64 ] || { echo "invalid account label" >&2; exit 2; }
 

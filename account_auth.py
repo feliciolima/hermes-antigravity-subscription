@@ -3,6 +3,8 @@
 Hermes calls ``auth_handler(action, args)`` first for these four actions and owns
 ``list``, ``remove`` and ``priority`` on the credential pool. Switching accounts is
 ``hermes auth priority <provider> <label> 0``; removing one is ``hermes auth remove``.
+After removing the active account the next row is not served until the user picks it:
+``hermes auth refresh <provider> <label>`` records that choice (see accounts.get_selected).
 
 Sign-in is agy's own: ``agy`` runs with the account home as HOME, prints its Google
 URL and asks for the code, and writes its own token file. Success means that token
@@ -51,16 +53,31 @@ def auth_handler(action: str, args: Any) -> bool:
         )
         return True
     if action == "refresh":
-        print(
-            "agy refreshes its own sign-in. To sign an account in again, remove its token file "
-            f"and run: hermes auth add {PROVIDER} --label <label>"
-        )
+        _refresh(getattr(args, "target", None))
         return True
     return False
 
 
 def _fail(message: str) -> "SystemExit":
     return SystemExit(message)
+
+
+def _refresh(target: Any) -> None:
+    """With a label: record it as the selected account. Without: explain (agy refreshes itself)."""
+    label = target.strip() if isinstance(target, str) else ""
+    if not label:
+        print(
+            "agy refreshes its own sign-in. To sign an account in again, remove its token file "
+            f"and run: hermes auth add {PROVIDER} --label <label>\n"
+            f"To choose the account that serves requests: hermes auth refresh {PROVIDER} <label> "
+            "(needed after removing the active account)."
+        )
+        return
+    try:
+        accounts.confirm_selected(label)
+    except accounts.AccountError as exc:
+        raise _fail(str(exc)) from exc
+    print(f'Selected Antigravity account "{label}". It now serves requests.')
 
 
 def _add(label: Any) -> None:
@@ -76,7 +93,10 @@ def _add(label: Any) -> None:
     if accounts.has_token(account):
         print(f'Account "{label}" is already signed in; registering it without a new sign-in.')
     else:
-        accounts.ensure_account_home(label)
+        try:
+            accounts.ensure_account_home(label)
+        except accounts.AccountError as exc:
+            raise _fail(str(exc)) from exc
         _sign_in(account)
         if not accounts.has_token(account):
             raise _fail(_no_token_message(account))
@@ -85,7 +105,10 @@ def _add(label: Any) -> None:
     if first:
         print(f'Added Antigravity account "{label}". It is now the active account (the first one).')
     else:
-        active = accounts.get_active()
+        try:
+            active = accounts.get_active()
+        except accounts.AccountError:
+            active = None
         print(
             f'Added Antigravity account "{label}". '
             f'The active account is still "{active.label if active else "?"}". '
@@ -149,7 +172,15 @@ def _status() -> None:
         print("  Note: ANTIGRAVITY_CONFIG_DIR is set; it wins and registered accounts are ignored.")
     try:
         listed = accounts.list_accounts()
-        active = accounts.get_active()
+    except accounts.AccountError as exc:
+        print(f"  Cannot read the accounts: {exc}")
+        return
+    active = None
+    notice = ""
+    try:
+        active = accounts.get_selected()
+    except (accounts.SelectionRequired, accounts.NoAccountSelected) as exc:
+        notice = str(exc)
     except accounts.AccountError as exc:
         print(f"  Cannot read the accounts: {exc}")
         return
@@ -180,6 +211,8 @@ def _status() -> None:
         )
     if override and override not in registered:
         print(f'  ANTIGRAVITY_ACCOUNT="{override}" is not registered; requests will fail.')
+    if notice:
+        print(f"  Selection required: {notice}")
     print(f"  Switch: hermes auth priority {PROVIDER} <label> 0   Remove: hermes auth remove {PROVIDER} <label>")
 
 
