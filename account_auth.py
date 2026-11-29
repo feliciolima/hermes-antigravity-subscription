@@ -66,6 +66,16 @@ def _refresh(target: Any) -> None:
     """With a label: record it as the selected account. Without: explain (agy refreshes itself)."""
     label = target.strip() if isinstance(target, str) else ""
     if not label:
+        try:
+            returned = accounts.reset_selection()
+        except accounts.AccountError as exc:
+            raise _fail(str(exc)) from exc
+        if returned:
+            print(
+                "No Antigravity account is registered and the selection was cleared: single-account "
+                "mode is back (the host default agy login is used)."
+            )
+            return
         print(
             "agy refreshes its own sign-in. To sign an account in again, remove its token file "
             f"and run: hermes auth add {PROVIDER} --label <label>\n"
@@ -185,6 +195,9 @@ def _status() -> None:
         print(f"  Cannot read the accounts: {exc}")
         return
     override = os.environ.get("ANTIGRAVITY_ACCOUNT", "").strip()
+    if not listed and notice:
+        print(f"  Selection required: {notice}")
+        return
     if not listed:
         print(
             "  No Antigravity accounts registered; the host default agy login is used.\n"

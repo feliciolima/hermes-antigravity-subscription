@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -55,7 +56,7 @@ def _remove(label):
 
 
 def _marker():
-    path = accounts.accounts_root() / ".selected"
+    path = accounts.selection_marker_path()
     return json.loads(path.read_text()) if path.exists() else None
 
 
@@ -86,8 +87,6 @@ def test_single_account_and_no_registry_are_unchanged(acct_env):
     assert accounts.resolve_selected() is None
     _add("a")
     assert accounts.resolve_selected().label == "a"
-    _remove("a")
-    assert accounts.resolve_selected() is None  # no registry again: upstream behaviour
 
 
 def test_removing_the_active_account_does_not_serve_the_next_one(acct_env):
@@ -224,17 +223,18 @@ def test_re_adding_the_removed_label_does_not_count_as_a_selection(acct_env):
 
 def test_rows_without_a_marker_require_a_selection(acct_env):
     _add("a", "b")
-    (accounts.accounts_root() / ".selected").unlink()
+    accounts.selection_marker_path().unlink()
     with pytest.raises(accounts.SelectionRequired):
         accounts.resolve_selected()
 
 
 def test_the_marker_holds_a_label_only_atomically_with_mode_0600(acct_env):
     _add("alpha")
-    path = accounts.accounts_root() / ".selected"
+    path = accounts.selection_marker_path()
     assert json.loads(path.read_text()) == {"selected": "alpha", "known": ["alpha"]}
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert [p.name for p in accounts.accounts_root().iterdir() if p.name.startswith(".selected")] == [".selected"]
+    leftovers = [p.name for p in path.parent.iterdir() if p.name.startswith(path.name) and p != path]
+    assert leftovers == [path.name + ".lock"] or leftovers == []
     for damaged in ("../../etc\n", "{", '{"selected": "../x", "known": ["alpha"]}',
                     '{"selected": "alpha", "known": ["alpha", "../x"]}', '{"selected": "alpha"}'):
         path.write_text(damaged)  # a damaged marker is not a selection
@@ -366,3 +366,281 @@ def test_a_row_that_reached_the_pool_without_the_plugin_is_known_after_one_reque
     _remove("hand")
     with pytest.raises(accounts.SelectionRequired):
         accounts.resolve_selected()
+
+
+# --- round 3 -------------------------------------------------------------------------------
+
+
+def _use_hermes_home(monkeypatch, path):
+    path.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HERMES_HOME", str(path))
+
+
+# M2: removing the last account must not fall back to the host login
+
+
+def test_removing_the_last_account_requires_a_selection_not_upstream(acct_env):
+    _add("a")
+    _remove("a")
+    assert accounts.list_accounts() == []
+    with pytest.raises(accounts.SelectionRequired, match=f"hermes auth refresh {PROVIDER}"):
+        accounts.resolve_selected()
+    with pytest.raises(accounts.SelectionRequired):
+        client_mod.AntigravityClient()
+
+
+def test_bare_refresh_returns_to_single_account_mode_when_no_account_is_left(acct_env, capsys):
+    _add("a")
+    _remove("a")
+    assert account_auth.auth_handler("refresh", _args(target=None)) is True
+    assert "single-account" in capsys.readouterr().out
+    assert not accounts.selection_marker_path().exists()
+    assert accounts.resolve_selected() is None  # upstream behaviour, chosen explicitly
+
+
+def test_bare_refresh_never_touches_the_marker_while_accounts_exist(acct_env):
+    _add("a", "b")
+    _remove("b")
+    before = accounts.selection_marker_path().read_text()
+    assert account_auth.auth_handler("refresh", _args(target=None)) is True
+    assert accounts.selection_marker_path().read_text() == before
+    with pytest.raises(accounts.SelectionRequired):
+        accounts.resolve_selected()
+
+
+def test_no_marker_ever_means_upstream_unchanged(acct_env):
+    assert not accounts.selection_marker_path().exists()
+    assert accounts.resolve_selected() is None
+    assert account_auth.auth_handler("refresh", _args(target=None)) is True
+    assert accounts.resolve_selected() is None
+
+
+def test_a_damaged_marker_with_no_accounts_still_fails_closed(acct_env):
+    accounts.selection_marker_path().write_text("garbage")
+    with pytest.raises(accounts.SelectionRequired):
+        accounts.resolve_selected()
+
+
+def test_status_after_the_last_removal_explains_the_way_back(acct_env, capsys):
+    _add("a")
+    _remove("a")
+    account_auth.auth_handler("status", _args())
+    out = capsys.readouterr().out
+    assert "host default agy login is used" not in out
+    assert f"hermes auth refresh {PROVIDER}" in out
+
+
+def test_adding_an_account_after_the_last_removal_is_a_fresh_choice(acct_env):
+    _add("a")
+    _remove("a")
+    _add("b")
+    assert accounts.resolve_selected().label == "b"
+
+
+def test_the_session_override_is_unknown_when_no_account_is_left(acct_env, monkeypatch):
+    _add("a")
+    _remove("a")
+    monkeypatch.setenv("ANTIGRAVITY_ACCOUNT", "a")
+    with pytest.raises(accounts.UnknownAccount):
+        accounts.resolve_selected()
+
+
+# S1: one marker per Hermes home
+
+
+def test_the_marker_lives_in_the_hermes_home(acct_env):
+    _add("a")
+    assert accounts.selection_marker_path().parent == acct_env.hermes_home
+
+
+def test_profiles_do_not_break_each_other(acct_env, monkeypatch):
+    p1, p2 = acct_env.tmp / "p1", acct_env.tmp / "p2"
+    _use_hermes_home(monkeypatch, p1)
+    _add("a")
+    _use_hermes_home(monkeypatch, p2)
+    _add("a", "b")
+    assert accounts.resolve_selected().label == "a"  # p2 rewrites only its own marker
+    _use_hermes_home(monkeypatch, p1)
+    assert accounts.resolve_selected().label == "a"  # p1 is untouched, no SelectionRequired
+    assert _marker() == {"selected": "a", "known": ["a"]}
+    _use_hermes_home(monkeypatch, p2)
+    assert _marker() == {"selected": "a", "known": ["a", "b"]}
+
+
+def test_a_choice_in_one_profile_never_vouches_for_another(acct_env, monkeypatch):
+    p1, p2 = acct_env.tmp / "p1", acct_env.tmp / "p2"
+    _use_hermes_home(monkeypatch, p1)
+    _add("a")
+    _use_hermes_home(monkeypatch, p2)
+    _add("a", "b")
+    _use_hermes_home(monkeypatch, p1)
+    account_auth.auth_handler("refresh", _args(target="a"))  # a choice in p1
+    _use_hermes_home(monkeypatch, p2)
+    _remove("b")
+    with pytest.raises(accounts.SelectionRequired):  # p2's own marker still knew b
+        accounts.resolve_selected()
+
+
+def test_a_profile_with_no_accounts_and_no_marker_stays_upstream(acct_env, monkeypatch):
+    _add("a", "b")  # the default home's pool and marker
+    _use_hermes_home(monkeypatch, acct_env.tmp / "p3")
+    assert accounts.resolve_selected() is None  # nothing registered here, no marker here
+
+
+# L5: the marker is read, modified and written under a lock
+
+
+def _blocks_until_released(action):
+    done = threading.Event()
+    errors = []
+
+    def run():
+        try:
+            action()
+        except BaseException as exc:  # reported below
+            errors.append(exc)
+        finally:
+            done.set()
+
+    with accounts._marker_lock():
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        assert not done.wait(0.4), "the writer did not wait for the lock"
+    assert done.wait(5), "the writer never finished after the lock was released"
+    thread.join()
+    assert errors == []
+
+
+def test_confirm_selected_waits_for_the_lock(acct_env):
+    _add("a")
+    _blocks_until_released(lambda: accounts.confirm_selected("a"))
+
+
+def test_registering_an_account_waits_for_the_lock(acct_env):
+    _add("a")
+    _blocks_until_released(lambda: accounts.register_account("b"))
+    assert _marker() == {"selected": "a", "known": ["a", "b"]}
+
+
+def test_the_resolution_rewrite_waits_for_the_lock(acct_env):
+    _add("a", "b")
+    _switch("b")  # the marker is now stale: the next resolution rewrites it
+    _blocks_until_released(lambda: accounts.resolve_selected())
+    assert _marker()["selected"] == "b"
+
+
+def test_a_writer_that_waited_uses_the_pool_as_it_is_after_the_wait(acct_env):
+    """The pool is read inside the lock, so a label added while the writer waited is not dropped."""
+    from agent.credential_pool import AUTH_TYPE_API_KEY, PooledCredential, load_pool
+
+    _add("a")
+    done = threading.Event()
+
+    def writer():
+        accounts.confirm_selected("a")
+        done.set()
+
+    with accounts._marker_lock():
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        assert not done.wait(0.3)
+        load_pool(PROVIDER).add_entry(
+            PooledCredential(
+                provider=PROVIDER, id="late01", label="late", auth_type=AUTH_TYPE_API_KEY,
+                priority=1, source=accounts.ACCOUNT_SOURCE, access_token=accounts.PLACEHOLDER_TOKEN,
+            )
+        )
+    assert done.wait(5)
+    thread.join()
+    assert _marker() == {"selected": "a", "known": ["a", "late"]}
+    _remove("late")
+    with pytest.raises(accounts.SelectionRequired):
+        accounts.resolve_selected()
+
+
+# L6: "known" must be a list
+
+
+@pytest.mark.parametrize(
+    "damaged",
+    ['{"selected": "a", "known": "a"}', '{"selected": "a", "known": {"a": 1}}',
+     '{"selected": ["a"], "known": ["a"]}', '{"selected": "a", "known": null}'],
+)
+def test_a_known_that_is_not_a_list_fails_closed(acct_env, damaged):
+    _add("a")
+    accounts.selection_marker_path().write_text(damaged)
+    with pytest.raises(accounts.SelectionRequired):
+        accounts.resolve_selected()
+
+
+# L7: a marker path that cannot be written is a typed error, not a traceback
+
+
+def test_refresh_reports_an_unwritable_marker_as_a_clear_error(acct_env):
+    _add("a")
+    path = accounts.selection_marker_path()
+    path.unlink()
+    path.mkdir()  # a directory where the file belongs
+    with pytest.raises(accounts.SelectionStateError):
+        accounts.confirm_selected("a")
+    with pytest.raises(SystemExit, match="selection"):
+        account_auth.auth_handler("refresh", _args(target="a"))
+    with pytest.raises(accounts.SelectionRequired):  # the request path still fails closed
+        accounts.resolve_selected()
+    assert not [p for p in path.parent.iterdir() if p.name.endswith(".tmp")]
+
+
+# L8: the marker is never read through a symlink and is always written 0600
+
+
+def test_a_symlinked_marker_is_not_a_selection_even_with_valid_content(acct_env):
+    _add("a")
+    real = acct_env.tmp / "elsewhere.json"
+    real.write_text(accounts.selection_marker_path().read_text())
+    accounts.selection_marker_path().unlink()
+    accounts.selection_marker_path().symlink_to(real)
+    with pytest.raises(accounts.SelectionRequired):
+        accounts.resolve_selected()
+
+
+def test_every_marker_write_is_mode_0600_whatever_the_umask(acct_env):
+    old = os.umask(0)
+    try:
+        _add("a")
+        assert stat.S_IMODE(accounts.selection_marker_path().stat().st_mode) == 0o600
+        _add("b")
+        assert stat.S_IMODE(accounts.selection_marker_path().stat().st_mode) == 0o600
+        _switch("b")
+        accounts.resolve_selected()  # rewrite
+        assert stat.S_IMODE(accounts.selection_marker_path().stat().st_mode) == 0o600
+        account_auth.auth_handler("refresh", _args(target="b"))
+        assert stat.S_IMODE(accounts.selection_marker_path().stat().st_mode) == 0o600
+    finally:
+        os.umask(old)
+
+
+def test_registering_reads_the_marker_inside_the_lock(acct_env):
+    """A writer that waited merges with what the previous writer left, instead of overwriting it."""
+    from agent.credential_pool import AUTH_TYPE_API_KEY, PooledCredential, load_pool
+
+    _add("a")
+    done = threading.Event()
+
+    def writer():
+        accounts.register_account("b")
+        done.set()
+
+    with accounts._marker_lock():
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        assert not done.wait(0.3)
+        load_pool(PROVIDER).add_entry(  # another writer finished first: a new row and its marker entry
+            PooledCredential(
+                provider=PROVIDER, id="late02", label="late", auth_type=AUTH_TYPE_API_KEY,
+                priority=1, source=accounts.ACCOUNT_SOURCE, access_token=accounts.PLACEHOLDER_TOKEN,
+            )
+        )
+        accounts._write_marker("a", {"a", "late"})
+    assert done.wait(5)
+    thread.join()
+    assert _marker() == {"selected": "a", "known": ["a", "b", "late"]}
