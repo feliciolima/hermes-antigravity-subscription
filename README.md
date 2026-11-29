@@ -300,6 +300,8 @@ Select **Antigravity Subscription DirectSDK**, then pick a model and effort leve
 hermes --provider antigravity-subscription-directsdk --model gemini-3.8-flash
 ```
 
+> **Model ids.** `-m` (or the configured default model) must be a model the login can serve: one listed by `agy models`, or a built-in id. Anything else fails at once with `Unknown model "<id>" for Antigravity account "<label>"` and the list that works; no `agy` process is started. If a command like `hermes -z ... --provider antigravity-subscription-directsdk` inherits another provider's default model, pass `-m` explicitly.
+
 ### Configuration file
 
 Add to `~/.hermes/config.yaml`:

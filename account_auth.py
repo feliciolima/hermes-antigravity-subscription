@@ -185,12 +185,15 @@ def _status() -> None:
     except accounts.AccountError as exc:
         print(f"  Cannot read the accounts: {exc}")
         return
+    # Mark exactly what a request would be served by (the override, the config dir, the selection).
     active = None
     notice = ""
     try:
-        active = accounts.get_selected()
+        active = accounts.resolve_selected()
     except (accounts.SelectionRequired, accounts.NoAccountSelected) as exc:
         notice = str(exc)
+    except accounts.UnknownAccount:
+        pass  # reported below as "ANTIGRAVITY_ACCOUNT ... is not registered"
     except accounts.AccountError as exc:
         print(f"  Cannot read the accounts: {exc}")
         return
