@@ -19,6 +19,11 @@ selected account's own token or it fails. It is never served by another row, by 
 host default login, by ``/root`` or by a keyring session. With no account registered
 nothing here applies and the plugin behaves as upstream.
 
+Each account row carries its own non-secret placeholder token, ``<provider>:<label>``: core
+tells pool rows apart by a hash of the token, so rows sharing one placeholder would count as a
+single account in the desktop picker, and the placeholder also tells the quota hook which account
+core is asking about. Rows written before that are migrated once (see migrate_placeholders).
+
 No token content is read here. Paths are derived from the validated label only: a row's
 stored ``home`` is display metadata and is never trusted.
 """
@@ -51,8 +56,10 @@ logger = logging.getLogger(__name__)
 PROVIDER_NAME = "antigravity-subscription-directsdk"
 # Marks the pool rows that are accounts. Rows from any other source are ignored.
 ACCOUNT_SOURCE = "manual:antigravity-account"
-# The pool wants a token string; this one is a placeholder, not a credential.
+# The pool wants a token string; these are placeholders, not credentials. Rows written before
+# per-account placeholders all carried the bare provider name (PLACEHOLDER_TOKEN).
 PLACEHOLDER_TOKEN = PROVIDER_NAME
+_PLACEHOLDER_PREFIX = PROVIDER_NAME + ":"
 
 _LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _warned_config_dir = False
@@ -96,6 +103,12 @@ class SelectionStateError(AccountError):
     code = "selection_state_error"
 
 
+class MigrationError(AccountError):
+    """Rewriting the placeholder tokens failed; the pool was left as it was."""
+
+    code = "placeholder_migration_failed"
+
+
 class UnsafeAccountDir(AccountError):
     code = "unsafe_account_dir"
 
@@ -127,6 +140,21 @@ def validate_label(label: Any) -> str:
             "and must not start with '.' or '-'."
         )
     return label
+
+
+def placeholder_for(label: str) -> str:
+    """The non-secret pool token of one account row: provider and label, stable and distinct."""
+    return _PLACEHOLDER_PREFIX + validate_label(label)
+
+
+def label_for_placeholder(token: Any) -> str | None:
+    """The label a placeholder names, or None when ``token`` is not one of ours (or malformed)."""
+    if not isinstance(token, str) or not token.startswith(_PLACEHOLDER_PREFIX):
+        return None
+    try:
+        return validate_label(token[len(_PLACEHOLDER_PREFIX):])
+    except InvalidLabel:
+        return None
 
 
 def accounts_root() -> Path:
@@ -283,8 +311,8 @@ def reset_selection() -> bool:
         return True
 
 
-def _pool_rows() -> list[dict[str, Any]]:
-    """Every row of the provider's pool, in priority order (ties keep file order)."""
+def _read_pool() -> list[dict[str, Any]]:
+    """The provider's pool rows exactly as core returns them (file order), or [] outside Hermes."""
     try:
         import hermes_cli  # noqa: F401
     except ImportError:  # not running under Hermes: no accounts feature
@@ -305,17 +333,124 @@ def _pool_rows() -> list[dict[str, Any]]:
             f"Cannot read the Hermes credential pool ({type(exc).__name__}); "
             "refusing to serve an unselected account."
         ) from exc
+    return [r for r in raw if isinstance(r, dict)]
+
+
+def _pool_rows() -> list[dict[str, Any]]:
+    """Every row of the provider's pool, in priority order (ties keep file order)."""
 
     def priority(row: dict[str, Any]) -> int:
         value = row.get("priority")
         return value if isinstance(value, int) and not isinstance(value, bool) else 10**9
 
-    return sorted((r for r in raw if isinstance(r, dict)), key=priority)
+    return sorted(_read_pool(), key=priority)
 
 
 def _rows() -> list[dict[str, Any]]:
     """The pool rows that are accounts, in priority order."""
     return [r for r in _pool_rows() if r.get("source") == ACCOUNT_SOURCE]
+
+
+def _stale_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Account rows whose token is not their own placeholder (and whose label is usable)."""
+    out = []
+    for row in rows:
+        if row.get("source") != ACCOUNT_SOURCE:
+            continue
+        try:
+            wanted = placeholder_for(row.get("label"))
+        except InvalidLabel:
+            continue
+        if row.get("access_token") != wanted:
+            out.append(row)
+    return out
+
+
+def _store_owns_rows() -> bool:
+    """True when this Hermes home's own store holds the provider's rows (not the global-root fallback)."""
+    try:
+        from hermes_cli.auth import _load_auth_store
+
+        pool = (_load_auth_store() or {}).get("credential_pool")
+    except Exception as exc:
+        raise MigrationError(f"Cannot tell whose store holds the pool ({type(exc).__name__}); nothing was changed.") from exc
+    rows = pool.get(PROVIDER_NAME) if isinstance(pool, dict) else None
+    return isinstance(rows, list) and bool(rows)
+
+
+def _migrate_locked() -> int:
+    """migrate_placeholders without taking the lock (the caller holds it)."""
+    raw = _read_pool()
+    stale = _stale_rows(raw)
+    if not stale:
+        return 0
+    if not _store_owns_rows():
+        # A profile that reads the global rows must not write them into its own store (that would fork
+        # them and shadow the global ones). The owning home migrates them when it runs.
+        logger.debug("Antigravity account rows come from the global root; placeholder migration skipped here.")
+        return 0
+    try:
+        from hermes_cli.auth import write_credential_pool
+    except ImportError as exc:
+        raise MigrationError("Hermes' pool writer is not available; nothing was changed.") from exc
+
+    stale_ids = {id(row) for row in stale}
+    planned = [
+        {**row, "access_token": placeholder_for(row["label"])} if id(row) in stale_ids else row for row in raw
+    ]
+    # Only the token of an account row may differ from what is stored now.
+    for before, after in zip(raw, planned):
+        if {k: v for k, v in before.items() if k != "access_token"} != {k: v for k, v in after.items() if k != "access_token"}:
+            raise MigrationError("Internal check failed: more than the token would change; nothing was changed.")
+
+    def bases(rows: list[dict[str, Any]]) -> dict[str, tuple[Any, Any]]:
+        return {r["id"]: (r.get("access_token"), r.get("refresh_token")) for r in rows if r.get("id")}
+
+    try:
+        write_credential_pool(PROVIDER_NAME, planned, token_bases=bases(raw))
+        landed = _read_pool()
+    except Exception as exc:
+        raise MigrationError(f"Cannot rewrite the pool ({type(exc).__name__}); nothing was changed.") from exc
+    if landed == planned:
+        return len(stale)
+    # The store does not read back as planned (a concurrent writer, a core change): put the old rows back.
+    try:
+        write_credential_pool(PROVIDER_NAME, raw, token_bases=bases(landed))
+        restored = _read_pool() == raw
+    except Exception:
+        restored = False
+    raise MigrationError(
+        "The pool did not read back as planned after the placeholder rewrite; "
+        + ("the previous rows were restored (rolled back)." if restored else "restoring the previous rows FAILED: check `hermes auth list`.")
+    )
+
+
+def migrate_placeholders() -> int:
+    """Give every account row its own placeholder token. Returns how many rows were rewritten.
+
+    One-time and idempotent: rows that already carry ``<provider>:<label>`` are not touched and the
+    store is not rewritten when nothing is stale. Only the ``access_token`` of an account row
+    (source ``manual:antigravity-account`` with a usable label) changes; ids, labels, priorities,
+    order, extras and every non-account row stay byte-for-byte as stored. Fails closed: on any error
+    the previous rows are left (or put back) and a MigrationError is raised. Rows a profile only
+    reads from the global root are skipped, not copied.
+    """
+    with _marker_lock():
+        return _migrate_locked()
+
+
+_warned_migration = False
+
+
+def _migrate_quietly() -> None:
+    """For the request path: migrate if needed, and keep serving if it cannot (warn once)."""
+    global _warned_migration
+    try:
+        _migrate_locked()
+    except AccountError as exc:
+        if not _warned_migration:
+            _warned_migration = True
+            logger.warning("Antigravity placeholder migration skipped: %s", exc)
 
 
 def list_accounts() -> list[Account]:
@@ -368,6 +503,7 @@ def get_selected() -> Account | None:
     (no label) returns to single-account mode explicitly.
     """
     with _marker_lock(required=False):
+        _migrate_quietly()
         active = get_active()
         if active is None:
             if os.path.lexists(selection_marker_path()):
@@ -395,20 +531,54 @@ def get_selected() -> Account | None:
         return active
 
 
+def _confirm_locked(label: str) -> Account:
+    """confirm_selected without taking the lock (the caller holds it)."""
+    registered = {a.label for a in list_accounts()}
+    if label not in registered:
+        raise UnknownAccount(f'"{label}" is not a registered Antigravity account (see `hermes auth list {PROVIDER_NAME}`).')
+    active = get_active()
+    if active is None or active.label != label:
+        raise AccountError(
+            f'"{label}" is not at priority 0. Move it first: hermes auth priority {PROVIDER_NAME} {label} 0'
+        )
+    _write_marker(label, registered)
+    return active
+
+
 def confirm_selected(label: str) -> Account:
     """Record ``label`` as the user's explicit choice. It must be registered and at priority 0."""
     validate_label(label)
     with _marker_lock():
-        registered = {a.label for a in list_accounts()}
-        if label not in registered:
+        return _confirm_locked(label)
+
+
+def use_account(label: str) -> Account:
+    """Make ``label`` the serving account in one step: ``hermes auth priority <provider> <label> 0`` plus
+    ``hermes auth refresh <provider> <label>``.
+
+    Naming a label is an explicit choice, so it also clears a pending removal exactly as refresh does.
+    The priority move is core's own (``pool.move_entry``, the call behind ``hermes auth priority``).
+    An unknown, non-account or signed-out label raises before anything is changed. Sessions that are
+    already open keep the account they were created with (a client binds its account once).
+    """
+    validate_label(label)
+    with _marker_lock():
+        _migrate_quietly()
+        if label not in {a.label for a in list_accounts()}:
             raise UnknownAccount(f'"{label}" is not a registered Antigravity account (see `hermes auth list {PROVIDER_NAME}`).')
-        active = get_active()
-        if active is None or active.label != label:
-            raise AccountError(
-                f'"{label}" is not at priority 0. Move it first: hermes auth priority {PROVIDER_NAME} {label} 0'
-            )
-        _write_marker(label, registered)
-        return active
+        require_signed_in(Account(label))
+        from agent.credential_pool import load_pool
+
+        pool = load_pool(PROVIDER_NAME)
+        # By exact label among account rows: core's target lookup would match an entry id first, and a
+        # label may look like one.
+        matches = [e for e in pool.entries() if e.source == ACCOUNT_SOURCE and e.label == label]
+        if len(matches) != 1:
+            raise AccountError(f'"{label}" does not match exactly one Antigravity account row; nothing was changed.')
+        moved = pool.move_entry(matches[0].id, 0)
+        if moved is None or moved.priority != 0:
+            raise AccountError(f'Could not move "{label}" to priority 0; nothing else was changed.')
+        return _confirm_locked(label)
 
 
 def resolve_selected() -> Account | None:
@@ -513,7 +683,7 @@ def register_account(label: str) -> tuple[Account, bool]:
                 auth_type=AUTH_TYPE_API_KEY,
                 priority=0,
                 source=ACCOUNT_SOURCE,
-                access_token=PLACEHOLDER_TOKEN,
+                access_token=placeholder_for(label),
                 extra={"home": str(account_home(label))},
             )
         )
@@ -521,4 +691,5 @@ def register_account(label: str) -> tuple[Account, bool]:
             _write_marker(label, {label})  # the first account is the user's explicit choice
         elif marker is not None:
             _write_marker(marker[0], marker[1] | {label})  # a new account is known, nobody else changes
+        _migrate_quietly()  # rows from before per-account placeholders
         return Account(label), not existing

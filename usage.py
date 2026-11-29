@@ -444,11 +444,15 @@ def _window_label(group_name: str, window: str) -> str:
     return f"{prefix} ({w_label})"
 
 
-def to_account_usage_snapshot(usage: SubscriptionUsage, account: Any = None) -> AccountUsageSnapshot:
+def to_account_usage_snapshot(
+    usage: SubscriptionUsage, account: Any = None, *, identity: bool = True
+) -> AccountUsageSnapshot:
     """Convert SubscriptionUsage into a Hermes AccountUsageSnapshot.
 
     With an ``account`` the title carries its label (so /usage and the status bar show who
-    is serving) and ``identity`` is a non-secret per-account id.
+    is serving) and ``identity`` is a non-secret per-account id. ``identity=False`` leaves it
+    unset: core files a per-pool-row snapshot under the snapshot's own identity when it has one,
+    which would put it in a slot the picker never reads.
     """
     windows: list[AccountUsageWindow] = []
     for group in usage.groups:
@@ -478,7 +482,7 @@ def to_account_usage_snapshot(usage: SubscriptionUsage, account: Any = None) -> 
         fetched_at=usage.fetched_at,
         title=f"Antigravity subscription ({account.label})",
         windows=tuple(windows),
-        identity=f"antigravity-account:{account.label}",
+        identity=f"antigravity-account:{account.label}" if identity else None,
         raw=usage.raw,
     )
 
@@ -499,6 +503,27 @@ def get_account_usage_snapshot(
     if usage is None:
         return None
     return to_account_usage_snapshot(usage, account=scope)
+
+
+def get_row_usage_snapshot(label: str, force_refresh: bool = False) -> AccountUsageSnapshot | None:
+    """Quota of the registered, signed-in account ``label``, for the picker's per-pool-row request.
+
+    Core asks once per pool row with that row's token, which names the account (accounts.placeholder_for).
+    Never answers for a different account: an unregistered, unsigned or unreadable one returns None.
+    The snapshot carries no identity, so core files it under the row's own id.
+    """
+    try:
+        if label not in {a.label for a in _accounts.list_accounts()}:
+            return None
+    except _accounts.AccountError:
+        return None
+    account = _accounts.Account(label)
+    if not _accounts.has_token(account):
+        return None
+    usage = fetch_subscription_usage(force_refresh=force_refresh, account=account)
+    if usage is None:
+        return None
+    return to_account_usage_snapshot(usage, account=account, identity=False)
 
 
 def render_usage_text(usage: SubscriptionUsage) -> str:

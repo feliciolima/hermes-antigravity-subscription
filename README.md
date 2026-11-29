@@ -371,7 +371,7 @@ If the first pool row is not an Antigravity account (a hand-added row), no accou
 
 | What | Where |
 | :--- | :--- |
-| Account list and order | Hermes credential pool (`auth.json` under the Hermes home): a label and a placeholder token, never a credential. A profile with no rows of its own reads the global root's rows, as for any pooled provider. |
+| Account list and order | Hermes credential pool (`auth.json` under the Hermes home): a label and a placeholder token (`<provider>:<label>`), never a credential. A profile with no rows of its own reads the global root's rows, as for any pooled provider. |
 | Sign-in of one account | `~/.agy-accounts/<label>/` (mode `0700`), written by `agy` itself. Override the parent with `ANTIGRAVITY_ACCOUNTS_DIR`. The plugin sets the mode only of directories it creates, never of an existing accounts directory, and refuses a symlinked accounts directory or account directory. |
 | Selected account | `<HERMES_HOME>/antigravity-selected.json` (one per profile): the selected label and the registered labels (JSON, labels only), mode `0600`. |
 
@@ -380,6 +380,32 @@ The plugin never reads token contents, never copies a token, stores no e-mail ad
 **Sign-in.** `hermes auth add ... --label X` runs `agy -p "/usage" --output-format json` with the account directory as HOME and your terminal attached. It succeeds only if agy then leaves a token file in that directory; the exit code is not trusted, there is exactly one attempt, and a failure registers nothing. `agy` waits 60 seconds for the browser step and no way to extend that is confirmed: if it runs out, run the command again instead of looping. Where agy puts the token file after a real sign-in (the name `jetski-standalone-oauth-token` is the one observed in agy 1.5.19) is checked at the first real sign-in; if agy uses another name or place, the command fails and lists the file names it found.
 
 **Not included.** No automatic rotation or failover (a 429 is reported; switch by hand), no `model@label` in `/model`, no stored e-mail addresses. Google's terms treat access through third-party software as a possible breach and its FAQ says automated rotation is not supported on consumer plans; manual selection is the lower-exposure design but does not remove the risk. Do not use a primary Google account.
+
+**The desktop picker shows every account, with its own quota.** Core tells pool rows apart by a hash of their token, so rows that share one placeholder count as one account (the picker said "1 account" for three). Each account row now carries its own non-secret placeholder, `antigravity-subscription-directsdk:<label>`; new accounts get it when they are added, and rows written by the earlier release are migrated once:
+
+- The migration changes only the `access_token` of rows whose source is `manual:antigravity-account`; ids, labels, priorities, order, extras, the selection marker and every other row stay exactly as stored. It is idempotent (nothing is rewritten when nothing is stale), and it fails closed: on any error the previous rows are left or put back and a `placeholder_migration_failed` error is raised, while requests keep being served. It runs on the first request, `hermes auth status`, `hermes auth add` or `/antigravity` after the update. A profile that only reads the global root's rows does not copy them into its own store; the home that owns them migrates them.
+- Core asks the plugin for quota once per pool row, with that row's token, and the token names the account: the plugin answers for that account only (never another one, and nothing for an unknown or signed-out label). That costs one read-only `agy` usage query per account, throttled by core and cached for 60 s per account. `/usage` for the active account is labelled as before.
+
+**Switching inside Hermes: `/antigravity`.** A small companion plugin adds a slash command; the provider plugin does the work.
+
+```text
+/antigravity list            accounts, which one new sessions use, signed in, quota
+/antigravity use <label>     switch to that account
+```
+
+`use` moves the account to priority 0 with core's own call (what `hermes auth priority <provider> <label> 0` does) and confirms the choice (what `hermes auth refresh <provider> <label>` does), so naming a label also clears a pending removal. An unknown, non-account or signed-out label changes nothing and says why. It takes the same lock as every other write to the selection.
+
+**Chats that are already open keep their account.** Core keeps one client per session and reuses it turn after turn, and the plugin's client binds its account when it is created. So after `/antigravity use b` an open chat goes on with the account it started with; start a new session (`/new`) to use `b`. The command says so.
+
+Install the companion next to the provider plugin (it needs `1.0.35+multi.2` or later):
+
+```bash
+cp -r companion ~/.hermes/plugins/antigravity-accounts     # from a clone of this repository
+hermes plugins enable antigravity-accounts
+hermes plugins validate ~/.hermes/plugins/antigravity-accounts
+```
+
+Without the provider plugin loaded, or with an older one, `/antigravity` answers that it needs it instead of failing. The provider plugin works without the companion; the CLI commands above are unchanged.
 
 **Fork notes.** This fork keeps the plugin id, so a catalog entry with the same id can replace it on `hermes plugins update`: keep auto-update off for `antigravity-subscription-directsdk` and check `hermes plugins show antigravity-subscription-directsdk` after any update. Known-good versions and the procedure when `agy` updates are in [`docs/compat.md`](docs/compat.md); `scripts/smoke.sh <label>` checks one account.
 

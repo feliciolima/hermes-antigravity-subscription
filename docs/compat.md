@@ -36,6 +36,13 @@ The account design (file token storage forced by `SSH_CONNECTION`, no D-Bus, tok
 | Custom agent gate by `agy` version | `custom_agent.py` | Agent rejected, falls back to agy's default agent |
 | Sign-in prompt text and its 60 s wait | `account_auth.py` | `hermes auth add` times out |
 
+## Hermes core
+
+| Core | Result |
+| :--- | :--- |
+| v0.23.4 | Phase 1 and the first acceptance. |
+| v0.23.5 (`a428f5344f`) | The whole suite runs against it with no failures (797 passed before the picker work; the count with it is in the pull request). The picker work reads these core paths, so re-check them after a core update: `agent/account_usage_cache.py` (`_identity_id_for`, `remember_account_usage`), `agent/account_usage.py` (`fetch_account_usage`, the plugin hook call), `hermes_cli/inventory.py` (`_pool_usage_accounts`), `hermes_cli/auth.py` (`write_credential_pool`), `agent/credential_pool_admin.py` (`move_entry`) and `agent/client_lifecycle.py` (the request-client slot). `tests/test_placeholder_migration.py` and `tests/test_account_usage_rows.py` run them. |
+
 ## When agy updates or something breaks
 
 1. **Detect.** Compare `agy --version` with the table. Check `~/.gemini/antigravity-cli/log/` and the Hermes log.
