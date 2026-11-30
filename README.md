@@ -418,7 +418,7 @@ gemini-3.8-flash@second     account "second"
 
 **Open chats.** The account is resolved per request (see "One model row per account"): after `/antigravity use b`, a chat on a model name without `@` uses `b` from its next message (its history is then sent to that Google account), and a chat on `<model>@<label>` keeps `<label>`. The command says so.
 
-Install the companion next to the provider plugin (it needs `1.0.35+multi.2` or later; `multi.3` adds the per-account model rows, `multi.4` the quota-group rule for "Limited"):
+Install the companion next to the provider plugin (it needs `1.0.35+multi.2` or later; `multi.3` adds the per-account model rows, `multi.4` the quota-group rule for "Limited", `multi.5` the quota-error isolation above):
 
 ```bash
 cp -r companion ~/.hermes/plugins/antigravity-accounts     # from a clone of this repository
@@ -427,6 +427,14 @@ hermes plugins validate ~/.hermes/plugins/antigravity-accounts
 ```
 
 Without the provider plugin loaded, or with an older one, `/antigravity` answers that it needs it instead of failing. The provider plugin works without the companion; the CLI commands above are unchanged.
+
+### Quota errors
+
+A 429 ("Individual quota reached") or "AI credits balance is too low" on one account ends the turn after one request with a single line that names the account:
+
+`Antigravity account <label> is out of quota for <model>; resets in <time, if agy says>. Pick another account in the model picker or /antigravity use <label>.`
+
+Nothing switches silently and nothing is retried: the plugin raises `AntigravityQuotaError` and its classify hook answers `reason=unknown`, `retryable=False`, `should_rotate_credential=False`, `should_fallback=False`, which Hermes' credential pool does not act on. Without this, core benched and rotated its own selected pool row (not the `@label` account that answered) and retried, so one exhausted account took every account offline for about an hour. The same rule holds for a bare model id (the message names the default account). A transient error (network, server) keeps Hermes' normal retry. The error and the logs carry the label only, never a token or an email. `tests/test_quota_pool_isolation.py` runs the real core classifier and pool recovery.
 
 **Fork notes.** This fork keeps the plugin id, so a catalog entry with the same id can replace it on `hermes plugins update`: keep auto-update off for `antigravity-subscription-directsdk` and check `hermes plugins show antigravity-subscription-directsdk` after any update. Known-good versions and the procedure when `agy` updates are in [`docs/compat.md`](docs/compat.md); `scripts/smoke.sh <label>` checks one account.
 

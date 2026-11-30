@@ -133,7 +133,7 @@ class OutputLimitTests(unittest.TestCase):
                 self.assertTrue(verdict.retryable)
                 self.assertFalse(verdict.should_compress)
             for message, expected in [('max_trajectory_tokens', 'context_overflow'),
-                                      ('AI credits balance is too low', 'billing'),
+                                      ('AI credits balance is too low', 'unknown'),
                                       ('verify your account to continue', 'auth_permanent')]:
                 self.assertEqual(classify_api_error(RuntimeError(message),
                     provider='antigravity-subscription-directsdk').reason.value, expected)

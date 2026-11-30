@@ -235,8 +235,9 @@ def test_init_then_quota_before_content_aborts_the_turn(tmp_path: Path):
     with pytest.raises(RuntimeError) as ctx:
         list(stream)
 
-    assert "RESOURCE_EXHAUSTED" in str(ctx.value)
-    assert "Individual quota reached" in str(ctx.value)
+    assert ctx.value.code == "antigravity_quota"
+    assert "out of quota for fixture-only" in str(ctx.value)
+    assert "RESOURCE_EXHAUSTED" in ctx.value.detail
     client._terminate_process.assert_called()
 
 

@@ -100,6 +100,13 @@ _FAKE_AGY = textwrap.dedent(
         if os.environ.get("FAKE_AGY_STDERR_EXTRA"):
             print(os.environ["FAKE_AGY_STDERR_EXTRA"], file=sys.stderr)
         sys.exit(3)
+    if os.environ.get("FAKE_AGY_QUOTA") and "--model" in args:
+        # agy retries a 429 internally and says nothing on stdout; the only trace is its log line.
+        logdir = gem / "log"
+        logdir.mkdir(parents=True, exist_ok=True)
+        (logdir / "cli-fake.log").write_text(os.environ["FAKE_AGY_QUOTA"] + "\\n")
+        __import__("time").sleep(30)
+        sys.exit(1)
     if os.environ.get("FAKE_AGY_HOLD") and "--model" in args:
         __import__("time").sleep(float(os.environ["FAKE_AGY_HOLD"]))  # a one-shot that is still running
         sys.exit(0)

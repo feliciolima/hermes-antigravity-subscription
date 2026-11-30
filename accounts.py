@@ -128,6 +128,28 @@ class AccountConflict(AccountError):
     code = "account_conflict"
 
 
+class AntigravityQuotaError(AccountError):
+    """One account is out of quota (429) or credits. Names the account; never carries a credential.
+
+    Hermes' pool blames the entry it dispatched, not the ``@label`` account that answered, so this
+    error's classify verdict is one the pool does not act on (see ``_classify_antigravity_error``).
+    ``detail`` is agy's redacted log text, kept for diagnostics and out of ``str()``.
+    """
+
+    code = "antigravity_quota"
+
+    def __init__(self, account_label: str, model: str, detail: str = ""):
+        self.account_label = account_label
+        self.model = model
+        self.detail = detail
+        reset = re.search(r"resets? in (\d+h)?(\d+m)?(\d+(?:\.\d+)?s)?", detail or "", re.IGNORECASE)
+        when = f"; resets in {''.join(g for g in reset.groups() if g)}" if reset and any(reset.groups()) else ""
+        super().__init__(
+            f"Antigravity account {account_label} is out of quota for {model}{when}. "
+            f"Pick another account in the model picker or /antigravity use {account_label}."
+        )
+
+
 class MigrationError(AccountError):
     """Rewriting the placeholder tokens failed; the pool was left as it was."""
 

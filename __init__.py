@@ -312,6 +312,17 @@ def _classify_antigravity_error(
             "should_rotate_credential": False,
             "should_fallback": True,
         }
+    if getattr(error, "code", None) == "antigravity_quota":
+        # Core's pool blames the entry it dispatched, not the @label account that answered, so any
+        # reason it acts on (rate_limit, billing) would bench the wrong rows. "unknown" is not acted
+        # on, not retryable and not a retryable client reason: the turn ends after this one request.
+        return {
+            "reason": "unknown",
+            "retryable": False,
+            "should_compress": False,
+            "should_rotate_credential": False,
+            "should_fallback": False,
+        }
     err_str = f"{error} {message}".lower()
     if any(
         pattern in err_str
@@ -344,11 +355,13 @@ def _classify_antigravity_error(
             "billing cap",
         )
     ):
+        # Untyped billing text (no account known here): same inert verdict as AntigravityQuotaError.
         return {
-            "reason": "billing",
+            "reason": "unknown",
             "retryable": False,
-            "should_fallback": True,
             "should_compress": False,
+            "should_rotate_credential": False,
+            "should_fallback": False,
         }
     if any(
         pattern in err_str

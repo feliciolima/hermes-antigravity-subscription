@@ -1262,14 +1262,14 @@ class AntigravityPluginTests(unittest.TestCase):
         verdict_billing = hook(RuntimeError("Antigravity execution failed: Your AI credits balance is too low to continue."))
         self.assertEqual(
             verdict_billing,
-            {"reason": "billing", "retryable": False, "should_fallback": True, "should_compress": False},
+            {"reason": "unknown", "retryable": False, "should_compress": False, "should_rotate_credential": False, "should_fallback": False},
         )
 
         # Test daily or billing cap (billing)
         verdict_cap = hook(RuntimeError("Antigravity model error: daily or billing cap reached"))
         self.assertEqual(
             verdict_cap,
-            {"reason": "billing", "retryable": False, "should_fallback": True, "should_compress": False},
+            {"reason": "unknown", "retryable": False, "should_compress": False, "should_rotate_credential": False, "should_fallback": False},
         )
 
         # Test account verification required (auth_permanent)
@@ -1308,9 +1308,11 @@ class AntigravityPluginTests(unittest.TestCase):
         # Test billing classification via Hermes error classifier
         err_billing = RuntimeError("Antigravity execution failed: Your AI credits balance is too low to continue.")
         classified_billing = classify_api_error(err_billing, provider="antigravity-subscription-directsdk")
-        self.assertEqual(classified_billing.reason, FailoverReason.billing)
+        # Same inert verdict as a typed quota error: core's pool would bench the wrong row on "billing".
+        self.assertEqual(classified_billing.reason, FailoverReason.unknown)
         self.assertFalse(classified_billing.retryable)
-        self.assertTrue(classified_billing.should_fallback)
+        self.assertFalse(classified_billing.should_fallback)
+        self.assertFalse(classified_billing.should_rotate_credential)
 
         # Test auth_permanent classification via Hermes error classifier
         err_auth = RuntimeError("Verify your account to continue at https://g.co/verify")
@@ -2603,8 +2605,9 @@ class AntigravityPluginTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 list(stream)
 
-            self.assertIn("RESOURCE_EXHAUSTED", str(ctx.exception))
-            self.assertIn("Individual quota reached", str(ctx.exception))
+            self.assertEqual(ctx.exception.code, "antigravity_quota")
+            self.assertIn("out of quota for gemini-3.8-flash; resets in 1h49m22s", str(ctx.exception))
+            self.assertIn("Individual quota reached", ctx.exception.detail)
             mock_client._terminate_process.assert_called_with(mock_proc)
 
     def test_worker_nonzero_exit_propagates_stderr(self):
@@ -2631,7 +2634,8 @@ class AntigravityPluginTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             list(stream)
 
-        self.assertIn("Your AI credits balance is too low to continue.", str(ctx.exception))
+        self.assertEqual(ctx.exception.code, "antigravity_quota")
+        self.assertIn("Your AI credits balance is too low to continue.", ctx.exception.detail)
 
 
 if __name__ == "__main__":

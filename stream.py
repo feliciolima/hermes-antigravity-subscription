@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from typing import Any, Generator, Iterator, NamedTuple
 
 try:
+    from .accounts import AntigravityQuotaError
     from .custom_agent import note_custom_agent_rejection
     from .process import _check_early_quota_error, redact_agy_text
     from .prompt import (
@@ -33,6 +34,7 @@ try:
         media_reference_paths,
     )
 except ImportError:
+    from accounts import AntigravityQuotaError
     from custom_agent import note_custom_agent_rejection
     from process import _check_early_quota_error, redact_agy_text
     from prompt import (
@@ -341,6 +343,12 @@ def _tool_call_correction_prompt(rejected: list[tuple[str, str]], accepted_count
     return "\n".join(lines)
 
 
+_QUOTA_TEXT_RE = re.compile(
+    r"resource_exhausted|individual quota|quota exceeded|code 429|credits balance is too low|billing cap",
+    re.IGNORECASE,
+)
+
+
 class AntigravityStream(Iterator[Any]):
     """Streaming iterator yielding OpenAI ChatCompletionChunk objects from CLI stream-json."""
 
@@ -366,7 +374,9 @@ class AntigravityStream(Iterator[Any]):
         close_stdin_after_segments: bool = False,
         native_block_retry: bool = False,
         media_paths: set[str] | frozenset[str] | None = None,
+        account_label: str = "",
     ):
+        self.account_label = account_label or "default"
         # Loud pairing, not a defaulted bool (review nit): a future site
         # passing worker_lock WITHOUT worker_lock_held would silently never
         # release it -- a permanent _worker_lock leak that degrades every
@@ -465,6 +475,13 @@ class AntigravityStream(Iterator[Any]):
 
     def __iter__(self) -> "AntigravityStream":
         return self
+
+    def _model_error(self, detail: object) -> RuntimeError:
+        """The error for agy's reported failure: a quota/billing one names the account and is typed."""
+        text = str(detail)
+        if _QUOTA_TEXT_RE.search(text):
+            return AntigravityQuotaError(self.account_label, self.model, redact_agy_text(text))
+        return RuntimeError(f"Antigravity model error: {detail}")
 
     def _raise_if_cancelled(self) -> None:
         if getattr(self.client, "_cancelled", False) is True:
@@ -990,7 +1007,7 @@ class AntigravityStream(Iterator[Any]):
                 # A split full send raises here, before the result handler
                 # that records a refused agent. Record it here too.
                 self._note_agent_rejection(error)
-                raise RuntimeError(f"Antigravity model error: {error}")
+                raise self._model_error(error)
             raise RuntimeError(
                 "Antigravity execution failed: context priming part "
                 f"{part}/{self._segment_total} ended with status {status!r}"
@@ -1123,8 +1140,8 @@ class AntigravityStream(Iterator[Any]):
                     if quota_err:
                         self._early_error = quota_err
                         logger.warning(
-                            "Antigravity process hit early quota limit: %s; terminating to prevent hang.",
-                            quota_err,
+                            "Antigravity account %s hit its quota limit; terminating to prevent hang.",
+                            self.account_label,
                         )
                         self.client._terminate_process(self.proc)
                         break
@@ -1195,12 +1212,12 @@ class AntigravityStream(Iterator[Any]):
             while time.monotonic() < deadline:
                 self._raise_if_cancelled()
                 if self._early_error:
-                    raise RuntimeError(f"Antigravity model error: {self._early_error}")
+                    raise self._model_error(self._early_error)
 
                 line = self.proc.stdout.readline() if self.proc.stdout else ""
                 self._raise_if_cancelled()
                 if self._early_error:
-                    raise RuntimeError(f"Antigravity model error: {self._early_error}")
+                    raise self._model_error(self._early_error)
 
                 if not line:
                     if self.proc.poll() is not None:
@@ -1558,7 +1575,7 @@ class AntigravityStream(Iterator[Any]):
                 returncode = self.proc.poll()
 
                 if self._early_error:
-                    raise RuntimeError(f"Antigravity model error: {self._early_error}")
+                    raise self._model_error(self._early_error)
 
                 # A result carrying an "error" field fails the turn whatever
                 # its status says (status was not the only failure channel:
@@ -1584,7 +1601,7 @@ class AntigravityStream(Iterator[Any]):
                         raise RuntimeError(
                             f"Antigravity execution failed: {stall_detail[0]}; agy reported: {error_msg}"
                         )
-                    raise RuntimeError(f"Antigravity model error: {error_msg}")
+                    raise self._model_error(error_msg)
 
                 # `not in (None, 0)`, not `!= 0`: with the raw poll() above,
                 # None means "still alive", and an alive process that
@@ -1594,12 +1611,14 @@ class AntigravityStream(Iterator[Any]):
                 if not neutralized_tool_step and not has_tool_calls and not has_content and returncode not in (None, 0):
                     quota_err = _check_early_quota_error(gemini_dir, min_mtime=start_wall)
                     if quota_err:
-                        raise RuntimeError(f"Antigravity model error: {quota_err}")
+                        raise self._model_error(quota_err)
                     err_detail = error_msg or stderr_out.strip() or f"Process exited with return code {returncode}"
                     # An agy that refuses the spawn says so on stderr and
                     # exits (3) without a result event. The match needs the raw text;
                     # the user-facing error gets the sanitized one.
                     self._note_agent_rejection(err_detail)
+                    if _QUOTA_TEXT_RE.search(err_detail):
+                        raise self._model_error(err_detail)
                     raise RuntimeError(
                         f"Antigravity execution failed: "
                         f"{self._user_failure_detail(error_msg, stderr_out, f'Process exited with return code {returncode}')}"
@@ -1636,7 +1655,7 @@ class AntigravityStream(Iterator[Any]):
                     )
             else:
                 if self._early_error:
-                    raise RuntimeError(f"Antigravity model error: {self._early_error}")
+                    raise self._model_error(self._early_error)
 
                 # A result carrying an "error" field fails the turn whatever
                 # its status says. This is the incident shape: agy's pubsub
@@ -1660,16 +1679,18 @@ class AntigravityStream(Iterator[Any]):
                         raise RuntimeError(
                             f"Antigravity execution failed: {stall_detail[0]}; agy reported: {error_msg}"
                         )
-                    raise RuntimeError(f"Antigravity model error: {error_msg}")
+                    raise self._model_error(error_msg)
 
                 worker_exit = self.proc.poll()
                 if not neutralized_tool_step and not has_tool_calls and not has_content and worker_exit not in (None, 0):
                     quota_err = _check_early_quota_error(gemini_dir, min_mtime=start_wall)
                     if quota_err:
-                        raise RuntimeError(f"Antigravity model error: {quota_err}")
+                        raise self._model_error(quota_err)
                     stderr_out = self._get_stderr_tail()
                     err_detail = error_msg or stderr_out.strip() or f"worker process exited with return code {worker_exit}"
                     self._note_agent_rejection(err_detail)
+                    if _QUOTA_TEXT_RE.search(err_detail):
+                        raise self._model_error(err_detail)
                     raise RuntimeError(
                         f"Antigravity execution failed: "
                         f"{self._user_failure_detail(error_msg, stderr_out, f'worker process exited with return code {worker_exit}')}"
