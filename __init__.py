@@ -324,6 +324,19 @@ def _classify_antigravity_error(
             "should_fallback": False,
         }
     err_str = f"{error} {message}".lower()
+    # Untyped confirmed quota/billing text (no account known here): the same inert verdict as the typed
+    # error. Quota phrases need the plugin's own message prefix; an overload that merely carries a 429
+    # marker matches neither and keeps core's retry.
+    if any(p in err_str for p in ("ai credits balance is too low", "credits balance is too low", "billing cap")) or (
+        "antigravity" in err_str and any(p in err_str for p in ("individual quota", "quota exceeded"))
+    ):
+        return {
+            "reason": "unknown",
+            "retryable": False,
+            "should_compress": False,
+            "should_rotate_credential": False,
+            "should_fallback": False,
+        }
     if any(
         pattern in err_str
         for pattern in (
@@ -345,23 +358,6 @@ def _classify_antigravity_error(
             "reason": "server_error",
             "retryable": True,
             "should_compress": False,
-        }
-    if any(
-        pattern in err_str
-        for pattern in (
-            "ai credits balance is too low",
-            "credits balance is too low",
-            "daily or billing cap",
-            "billing cap",
-        )
-    ):
-        # Untyped billing text (no account known here): same inert verdict as AntigravityQuotaError.
-        return {
-            "reason": "unknown",
-            "retryable": False,
-            "should_compress": False,
-            "should_rotate_credential": False,
-            "should_fallback": False,
         }
     if any(
         pattern in err_str

@@ -183,9 +183,10 @@ def test_message_is_one_line_with_label_group_and_reset_and_no_secret():
     assert "\n" not in msg
     assert msg == (
         "Antigravity account feliciorlima is out of quota for gemini-3.8-flash; resets in 1h49m22s. "
-        "Pick another account in the model picker or /antigravity use feliciorlima."
+        "Pick another account in the model picker, or /antigravity use <other-label> "
+        "(it switches the default for model names without @)."
     )
-    assert "Pick another account in the model picker or /antigravity use" in msg
+    assert "use feliciorlima" not in msg  # /antigravity use never fixes the exhausted account itself
     for needle in ("ya29.", "1//", "@example.com", "SECRET"):
         assert needle not in msg
 
@@ -217,3 +218,39 @@ def test_stream_raises_typed_error_for_an_early_quota_log(tmp_path):
     with pytest.raises(accounts.AntigravityQuotaError) as ctx:
         list(stream)
     assert ctx.value.account_label == "lbl" and ctx.value.model == "gemini-3.8-flash"
+
+
+def test_pinned_request_copy_points_to_the_picker_not_to_antigravity_use():
+    msg = str(accounts.AntigravityQuotaError("alpha", "gem", "Individual quota reached.", pinned=True))
+    assert msg == (
+        "Antigravity account alpha is out of quota for gem. "
+        "Pick another account's row in the model picker, or /model gem@<other-label>."
+    )
+    assert "/antigravity use" not in msg
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_billing_copy_is_credit_specific_with_no_rotation_promise(pinned):
+    msg = str(accounts.AntigravityQuotaError("alpha", "gem", "Your AI credits balance is too low", pinned=pinned))
+    assert msg.startswith("AI credits too low on account alpha for gem. Add credits there, or ")
+    assert "out of quota" not in msg and "use alpha" not in msg
+
+
+def test_quota_in_the_stream_knows_whether_the_request_was_pinned(acct_env, pool3, made, monkeypatch):
+    pinned = _request_with_quota(acct_env, made, monkeypatch, "feliciorlima-flash-high@feliciorlima")
+    assert "/antigravity use" not in str(pinned) and "/model feliciorlima-flash-high@<other-label>" in str(pinned)
+    bare = _request_with_quota(acct_env, made, monkeypatch, "felicioht4-flash-high")
+    assert "/antigravity use <other-label>" in str(bare)
+
+
+def test_a_sibling_account_is_dispatched_on_its_own_after_a_quota_error(acct_env, pool3, made, monkeypatch):
+    _request_with_quota(acct_env, made, monkeypatch, "felicioht2-flash-high@felicioht2")
+    monkeypatch.delenv("FAKE_AGY_QUOTA")
+    try:
+        _turn(acct_env, "feliciorlima-flash-high@feliciorlima", made)
+    except Exception:
+        pass  # the fake supplies no completion; only the dispatch matters
+    calls = _agy_model_calls(acct_env)
+    assert len(calls) == 2, "the sibling request must reach agy exactly once"
+    assert calls[0]["HOME"] != calls[1]["HOME"], "each account runs under its own isolated HOME"
+    assert _marked(pool3) == []

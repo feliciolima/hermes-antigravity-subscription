@@ -138,16 +138,23 @@ class AntigravityQuotaError(AccountError):
 
     code = "antigravity_quota"
 
-    def __init__(self, account_label: str, model: str, detail: str = ""):
+    def __init__(self, account_label: str, model: str, detail: str = "", *, pinned: bool = False):
         self.account_label = account_label
         self.model = model
         self.detail = detail
         reset = re.search(r"resets? in (\d+h)?(\d+m)?(\d+(?:\.\d+)?s)?", detail or "", re.IGNORECASE)
         when = f"; resets in {''.join(g for g in reset.groups() if g)}" if reset and any(reset.groups()) else ""
-        super().__init__(
-            f"Antigravity account {account_label} is out of quota for {model}{when}. "
-            f"Pick another account in the model picker or /antigravity use {account_label}."
+        # /antigravity use changes the default only: a fixed model@label request ignores it.
+        other = (
+            f"pick another account's row in the model picker, or /model {model}@<other-label>"
+            if pinned
+            else "pick another account in the model picker, or /antigravity use <other-label> "
+            "(it switches the default for model names without @)"
         )
+        if re.search(r"credits balance is too low|billing cap", detail or "", re.IGNORECASE):
+            super().__init__(f"AI credits too low on account {account_label} for {model}. Add credits there, or {other}.")
+        else:
+            super().__init__(f"Antigravity account {account_label} is out of quota for {model}{when}. {other[0].upper()}{other[1:]}.")
 
 
 class MigrationError(AccountError):

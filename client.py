@@ -1334,6 +1334,7 @@ class AntigravityClient:
         stream: bool,
         media_paths: set[str] | None = None,
         account_label: str = "",
+        account_pinned: bool = False,
     ) -> Any:
         segments = self._full_send_segments(
             messages, model=model, tools=tools, tool_choice=tool_choice, branch="oneshot"
@@ -1406,6 +1407,7 @@ class AntigravityClient:
             close_stdin_after_segments=True,
             media_paths=media_paths,
             account_label=account_label,
+            account_pinned=account_pinned,
         )
         if stream:
             return stream_iter
@@ -1443,6 +1445,7 @@ class AntigravityClient:
         self._restore_pruned_workspace()
         self._request_state.key = self._key_of(account)
         account_label = self._request_state.key
+        account_pinned = _accounts.split_model_id(model)[1] is not None
 
         effort_param = reasoning_effort or extra_kwargs.get("reasoning_effort")
         resolved_model, effort = self._resolve_model_and_effort(target.model, effort_param, account)
@@ -1585,6 +1588,7 @@ class AntigravityClient:
                     native_block_retry=native_block_retry,
                     media_paths=turn_media_paths,
                     account_label=account_label,
+            account_pinned=account_pinned,
                 )
                 if stream:
                     return stream_iter
@@ -1647,6 +1651,7 @@ class AntigravityClient:
                         native_block_retry=native_block_retry,
                         media_paths=turn_media_paths,
                         account_label=account_label,
+            account_pinned=account_pinned,
                     )
                 try:
                     self._raise_if_cancelled()
@@ -1674,4 +1679,5 @@ class AntigravityClient:
                 stream=stream,
                 media_paths=turn_media_paths,
                 account_label=account_label,
+            account_pinned=account_pinned,
             )

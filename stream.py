@@ -344,7 +344,7 @@ def _tool_call_correction_prompt(rejected: list[tuple[str, str]], accepted_count
 
 
 _QUOTA_TEXT_RE = re.compile(
-    r"resource_exhausted|individual quota|quota exceeded|code 429|credits balance is too low|billing cap",
+    r"individual quota|quota exceeded|credits balance is too low|billing cap",
     re.IGNORECASE,
 )
 
@@ -375,8 +375,13 @@ class AntigravityStream(Iterator[Any]):
         native_block_retry: bool = False,
         media_paths: set[str] | frozenset[str] | None = None,
         account_label: str = "",
+        account_pinned: bool = False,
     ):
         self.account_label = account_label or "default"
+        self.account_pinned = account_pinned
+        self._tail: list[Any] = []
+        self._sent_text = False
+        self._sent_tool_calls = False
         # Loud pairing, not a defaulted bool (review nit): a future site
         # passing worker_lock WITHOUT worker_lock_held would silently never
         # release it -- a permanent _worker_lock leak that degrades every
@@ -480,7 +485,9 @@ class AntigravityStream(Iterator[Any]):
         """The error for agy's reported failure: a quota/billing one names the account and is typed."""
         text = str(detail)
         if _QUOTA_TEXT_RE.search(text):
-            return AntigravityQuotaError(self.account_label, self.model, redact_agy_text(text))
+            return AntigravityQuotaError(
+                self.account_label, self.model, redact_agy_text(text), pinned=self.account_pinned
+            )
         return RuntimeError(f"Antigravity model error: {detail}")
 
     def _raise_if_cancelled(self) -> None:
@@ -491,11 +498,17 @@ class AntigravityStream(Iterator[Any]):
 
     def __next__(self) -> Any:
         self._raise_if_cancelled()
+        if self._tail:
+            return self._tail.pop(0)
         if self._closed:
             raise StopIteration
         try:
             chunk = next(self._generator)
             self._raise_if_cancelled()
+            choice = chunk.choices[0] if chunk.choices else None
+            if choice is not None:
+                self._sent_text = self._sent_text or bool(choice.delta.content)
+                self._sent_tool_calls = self._sent_tool_calls or bool(choice.delta.tool_calls)
             return chunk
         except StopIteration:
             self._closed = True
@@ -509,8 +522,14 @@ class AntigravityStream(Iterator[Any]):
             if not self.is_worker:
                 self.close()
             raise
-        except Exception:
+        except Exception as exc:
             self.close()
+            if getattr(exc, "code", None) == "antigravity_quota" and self._sent_text and not self._sent_tool_calls:
+                # Core turns any error after delivered text into a length stub and sends a
+                # continuation request, which hides this terminal error. End the reply instead: the
+                # delivered text stays and the account message follows it as its last line.
+                self._tail = [self._make_chunk(content=f"\n\n{exc}"), self._make_chunk(finish_reason="stop")]
+                return self._tail.pop(0)
             raise
 
     def _release_worker_lock_once(self) -> None:
@@ -1594,12 +1613,15 @@ class AntigravityStream(Iterator[Any]):
                 # verdict above, so this failed turn can never reach the
                 # worker-history update.
                 if error_msg or status == "ERROR":
-                    if stall_detail:
+                    # A quota/billing result that lands as the watchdog kills agy is still that
+                    # account's quota: typed and redacted like any other, never the stall text.
+                    if stall_detail and not _QUOTA_TEXT_RE.search(str(error_msg)):
                         # The stall watchdog killed agy and it had time to
                         # report `interrupted`. Name the stall, or the turn
                         # reads as a model refusal rather than a hang.
                         raise RuntimeError(
-                            f"Antigravity execution failed: {stall_detail[0]}; agy reported: {error_msg}"
+                            f"Antigravity execution failed: {stall_detail[0]}; "
+                            f"agy reported: {redact_agy_text(error_msg)}"
                         )
                     raise self._model_error(error_msg)
 
@@ -1672,12 +1694,15 @@ class AntigravityStream(Iterator[Any]):
                 # update; the deltas already yielded cannot be retracted --
                 # Hermes aggregates a stream that raises mid-way.
                 if error_msg or status == "ERROR":
-                    if stall_detail:
+                    # A quota/billing result that lands as the watchdog kills agy is still that
+                    # account's quota: typed and redacted like any other, never the stall text.
+                    if stall_detail and not _QUOTA_TEXT_RE.search(str(error_msg)):
                         # The stall watchdog killed agy and it had time to
                         # report `interrupted`. Name the stall, or the turn
                         # reads as a model refusal rather than a hang.
                         raise RuntimeError(
-                            f"Antigravity execution failed: {stall_detail[0]}; agy reported: {error_msg}"
+                            f"Antigravity execution failed: {stall_detail[0]}; "
+                            f"agy reported: {redact_agy_text(error_msg)}"
                         )
                     raise self._model_error(error_msg)
 
