@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from typing import Any, Generator, Iterator, NamedTuple
 
 try:
-    from .accounts import AntigravityQuotaError
+    from .accounts import AntigravityQuotaError, latch_quota
     from .custom_agent import note_custom_agent_rejection
     from .process import _check_early_quota_error, redact_agy_text
     from .prompt import (
@@ -34,7 +34,7 @@ try:
         media_reference_paths,
     )
 except ImportError:
-    from accounts import AntigravityQuotaError
+    from accounts import AntigravityQuotaError, latch_quota
     from custom_agent import note_custom_agent_rejection
     from process import _check_early_quota_error, redact_agy_text
     from prompt import (
@@ -379,9 +379,8 @@ class AntigravityStream(Iterator[Any]):
     ):
         self.account_label = account_label or "default"
         self.account_pinned = account_pinned
-        self._tail: list[Any] = []
-        self._sent_text = False
-        self._sent_tool_calls = False
+        self._start_wall: float | None = None
+        self._result_error: object = None
         # Loud pairing, not a defaulted bool (review nit): a future site
         # passing worker_lock WITHOUT worker_lock_held would silently never
         # release it -- a permanent _worker_lock leak that degrades every
@@ -485,10 +484,30 @@ class AntigravityStream(Iterator[Any]):
         """The error for agy's reported failure: a quota/billing one names the account and is typed."""
         text = str(detail)
         if _QUOTA_TEXT_RE.search(text):
-            return AntigravityQuotaError(
-                self.account_label, self.model, redact_agy_text(text), pinned=self.account_pinned
-            )
+            detail = redact_agy_text(text)
+            latch_quota(self.account_label, self.model, detail)
+            return AntigravityQuotaError(self.account_label, self.model, detail, pinned=self.account_pinned)
         return RuntimeError(f"Antigravity model error: {detail}")
+
+    def _final_error(self, exc: Exception) -> Exception:
+        """The one exit for a failed stream. Quota/credits evidence beats every other cause.
+
+        agy's own report (typed error, watchdog log hit, result ``error`` field, a late log check)
+        outranks an incomplete tool frame or a stall, which are only how the stream ended: both
+        hide the account error and, being retryable, re-send the request. Redacted by _model_error.
+        """
+        if getattr(exc, "code", None) == "antigravity_quota":
+            return exc
+        evidence = self._early_error or self._result_error
+        gemini_dir = getattr(self.client, "_isolated_gemini_dir", None)
+        if not evidence and gemini_dir and self._start_wall is not None:
+            with contextlib.suppress(Exception):
+                evidence = _check_early_quota_error(gemini_dir, min_mtime=self._start_wall)
+        if evidence:
+            typed = self._model_error(evidence)
+            if getattr(typed, "code", None) == "antigravity_quota":
+                return typed
+        return exc
 
     def _raise_if_cancelled(self) -> None:
         if getattr(self.client, "_cancelled", False) is True:
@@ -498,17 +517,11 @@ class AntigravityStream(Iterator[Any]):
 
     def __next__(self) -> Any:
         self._raise_if_cancelled()
-        if self._tail:
-            return self._tail.pop(0)
         if self._closed:
             raise StopIteration
         try:
             chunk = next(self._generator)
             self._raise_if_cancelled()
-            choice = chunk.choices[0] if chunk.choices else None
-            if choice is not None:
-                self._sent_text = self._sent_text or bool(choice.delta.content)
-                self._sent_tool_calls = self._sent_tool_calls or bool(choice.delta.tool_calls)
             return chunk
         except StopIteration:
             self._closed = True
@@ -524,13 +537,10 @@ class AntigravityStream(Iterator[Any]):
             raise
         except Exception as exc:
             self.close()
-            if getattr(exc, "code", None) == "antigravity_quota" and self._sent_text and not self._sent_tool_calls:
-                # Core turns any error after delivered text into a length stub and sends a
-                # continuation request, which hides this terminal error. End the reply instead: the
-                # delivered text stays and the account message follows it as its last line.
-                self._tail = [self._make_chunk(content=f"\n\n{exc}"), self._make_chunk(finish_reason="stop")]
-                return self._tail.pop(0)
-            raise
+            final = self._final_error(exc)
+            if final is exc:
+                raise
+            raise final from exc
 
     def _release_worker_lock_once(self) -> None:
         """Release the worker request lock exactly once, and only if ours.
@@ -1140,6 +1150,7 @@ class AntigravityStream(Iterator[Any]):
         # value as a file-date bound made every log look newer than the turn,
         # so a stale quota line from a previous run could abort a healthy one.
         start_wall = time.time()
+        self._start_wall = start_wall
         # Why the read loop ended (diagnostics for missing-result failures):
         # None after the loop means the absolute deadline expired.
         stop_reason: str | None = None
@@ -1458,6 +1469,7 @@ class AntigravityStream(Iterator[Any]):
                         usage_data = res["usage"]
                     if "error" in res:
                         error_msg = res["error"]
+                        self._result_error = error_msg
                         # agy reports an agent it cannot run as a failed
                         # result. Recorded here so the retry of this turn
                         # spawns without the agent.

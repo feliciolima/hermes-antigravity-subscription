@@ -37,6 +37,8 @@ import logging
 import os
 import re
 import stat
+import threading
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -138,7 +140,9 @@ class AntigravityQuotaError(AccountError):
 
     code = "antigravity_quota"
 
-    def __init__(self, account_label: str, model: str, detail: str = "", *, pinned: bool = False):
+    def __init__(
+        self, account_label: str, model: str, detail: str = "", *, pinned: bool = False, checked_ago: float | None = None
+    ):
         self.account_label = account_label
         self.model = model
         self.detail = detail
@@ -155,6 +159,42 @@ class AntigravityQuotaError(AccountError):
             super().__init__(f"AI credits too low on account {account_label} for {model}. Add credits there, or {other}.")
         else:
             super().__init__(f"Antigravity account {account_label} is out of quota for {model}{when}. {other[0].upper()}{other[1:]}.")
+        if checked_ago is not None:
+            self.args = (f"{self.args[0]} (not re-sent; checked {int(checked_ago)} s ago)",)
+
+
+# A confirmed quota/credits error on (account, model) is remembered for QUOTA_LATCH_SECONDS, so the
+# retry loop and the continuation request core sends after partial text are refused locally instead of
+# starting agy again. In memory only; a restart forgets it, which is the safe direction.
+QUOTA_LATCH_SECONDS = 60.0
+_quota_latch: dict[tuple[str, str], tuple[float, str]] = {}
+_quota_latch_lock = threading.Lock()
+_quota_latch_clock = time.monotonic  # tests inject their own
+
+
+def latch_quota(account_label: str, model: str, detail: str = "") -> None:
+    """Remember a confirmed quota/credits error. The key is the served account and the bare model id."""
+    now = _quota_latch_clock()
+    with _quota_latch_lock:
+        for key in [k for k, (until, _d) in _quota_latch.items() if until <= now]:
+            del _quota_latch[key]
+        _quota_latch[(account_label, model)] = (now + QUOTA_LATCH_SECONDS, detail)
+
+
+def latched_quota(account_label: str, model: str, *, pinned: bool = False) -> AntigravityQuotaError | None:
+    """The typed error to raise instead of starting agy, or None when the pair is not latched."""
+    now = _quota_latch_clock()
+    with _quota_latch_lock:
+        hit = _quota_latch.get((account_label, model))
+        if hit is None:
+            return None
+        until, detail = hit
+        if until <= now:
+            del _quota_latch[(account_label, model)]
+            return None
+    return AntigravityQuotaError(
+        account_label, model, detail, pinned=pinned, checked_ago=QUOTA_LATCH_SECONDS - (until - now)
+    )
 
 
 class MigrationError(AccountError):

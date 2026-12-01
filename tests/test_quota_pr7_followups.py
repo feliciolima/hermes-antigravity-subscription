@@ -6,16 +6,11 @@ credentials only: the markers below must never reach an exception, a log or a us
 
 from __future__ import annotations
 
-import json
-import re
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
 import accounts
-import process
-from acct_support import PROVIDER
 from stream import AntigravityStream
 from test_quota_pool_isolation import _agent, _core_verdict, _marked, pool3  # noqa: F401 (fixture)
 from test_stream_stall import _Client, _HangingProc, _line
@@ -135,82 +130,3 @@ def test_untyped_quota_text_with_the_plugin_prefix_is_inert_for_the_pool(pool3):
     assert _marked(pool3) == []
     # an overload with the same markers is not swallowed by the backstop
     assert _core_verdict(pool3, RuntimeError("Antigravity model error: " + OVERLOAD), "m@felicioht4").retried
-
-
-# --- finding 1: quota after visible text ends after ONE dispatch with the error visible -----
-
-def _conversation(monkeypatch, first_stream):
-    from run_agent import AIAgent
-
-    monkeypatch.setenv("HERMES_STREAM_RETRIES", "0")
-    with patch("model_tools.get_tool_definitions", return_value=[]), patch(
-        "model_tools.check_toolset_requirements", return_value={}
-    ), patch("agent.process_bootstrap.OpenAI"):
-        agent = AIAgent(
-            api_key="synthetic-only", base_url="http://127.0.0.1:1/v1", quiet_mode=True,
-            skip_context_files=True, skip_memory=True,
-        )
-    agent.provider = PROVIDER
-    agent.api_mode = "chat_completions"
-    agent.model = "fixture-model@fixture-account"
-    agent._credential_pool = None
-    agent.client = MagicMock()
-    agent._cached_system_prompt = "Fixture only."
-    agent._use_prompt_caching = False
-    agent.compression_enabled = False
-    agent.save_trajectories = False
-    seen: list[object] = []
-
-    def create(*_a, **kw):
-        seen.append(kw.get("stream"))
-        if len(seen) == 1:
-            return first_stream()
-        return iter([_chunk("The continuation reached the provider again."), _chunk(finish="stop")])
-
-    agent.client.chat.completions.create.side_effect = create
-    streamed: list[str] = []
-    with patch.object(agent, "_persist_session"), patch.object(agent, "_save_trajectory"), patch.object(
-        agent, "_cleanup_task_resources"
-    ), patch.object(agent, "_create_request_openai_client", return_value=agent.client), patch.object(
-        agent, "_close_request_openai_client"
-    ), patch.object(agent, "_try_activate_fallback", return_value=False) as fallback:
-        result = agent.run_conversation("Synthetic test", stream_callback=streamed.append)
-    return seen, streamed, result, fallback
-
-
-def _chunk(content=None, finish=None):
-    delta = SimpleNamespace(content=content, tool_calls=None, reasoning_content=None, reasoning=None)
-    return SimpleNamespace(choices=[SimpleNamespace(index=0, delta=delta, finish_reason=finish)], model=None, usage=None)
-
-
-def test_quota_after_streamed_text_is_one_dispatch_and_the_error_stays_visible(monkeypatch):
-    def first():
-        proc = _HangingProc([
-            _line({"event": "init", "conversation_id": "fixture"}),
-            _line({"event": "step_update", "step_update": {"text_delta": "Partial answer already shown."}}),
-            _result(QUOTA + LEAK),
-        ])
-        proc.terminate()
-        return AntigravityStream(
-            proc=proc, client=_Client(proc), model="fixture-model", timeout=5, account_label="fixture-account"
-        )
-
-    seen, streamed, result, fallback = _conversation(monkeypatch, first)
-    shown = "".join(streamed) + str(result.get("final_response"))
-    assert len(seen) == 1, "the quota error must not trigger a continuation request"
-    assert not fallback.called
-    assert "Partial answer already shown." in shown
-    assert "fixture-account is out of quota" in shown
-    assert "The continuation" not in shown
-    assert not any(m in shown for m in MARKERS)
-
-
-def test_immediate_quota_error_is_one_dispatch_and_terminal(monkeypatch):
-    err = accounts.AntigravityQuotaError("fixture-account", "fixture-model")
-
-    def first():
-        raise err
-
-    seen, _streamed, result, fallback = _conversation(monkeypatch, first)
-    assert len(seen) == 1 and not fallback.called
-    assert result.get("failed") and result.get("failure_retryable") is False

@@ -53,6 +53,8 @@ class ResumedWorkerUsageTests(unittest.TestCase):
             ("process.resolve_real_token_path", {"return_value": None}),
             ("client.resolve_agy_command", {"return_value": "agy"}),
             ("process._link_macos_keychains", {}),
+            # a cold catalog would spend one scripted agy process on `agy models` (order-dependent)
+            ("models._run_models_probe", {"side_effect": OSError("no probe in this test")}),
         ):
             p = patch(target, **kw)
             p.start()

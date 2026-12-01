@@ -250,7 +250,7 @@ class AntigravitySubscriptionDirectSDKProfile(ProviderProfile):
         message: str = "",
         body: Any = None,
         model: str | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, Any]:
         return _classify_antigravity_error(
             error,
             status_code=status_code,
@@ -292,7 +292,37 @@ class AntigravitySubscriptionDirectSDKProfile(ProviderProfile):
         return get_account_usage_snapshot(force_refresh=force_refresh)
 
 
-def _classify_antigravity_error(
+# Every reason the hook may return. Core's pool acts only on billing, rate_limit, model_entitlement and
+# auth, and it blames its own entry, not the @label account: none of those may ever be returned here
+# (tests/test_quota_round3.py enumerates core's FailoverReason to prove it).
+ANTIGRAVITY_VERDICT_REASONS = frozenset({
+    "unknown", "upstream_rate_limit", "overloaded", "timeout", "server_error",
+    "context_overflow", "incomplete_response", "auth_permanent",
+})
+_TERMINAL_VERDICT = {"reason": "unknown", "retryable": False, "should_compress": False}
+_OVERLOAD_PATTERNS = ("overloaded", "no capacity", "capacity available", "try again later")
+
+
+def _classify_antigravity_error(error: Any, **kwargs: Any) -> dict[str, Any]:
+    """Total and pool-inert: always a verdict from ANTIGRAVITY_VERDICT_REASONS, never rotate or fallback.
+
+    Any failure of the classification itself is terminal rather than retried.
+    """
+    try:
+        verdict = dict(_classify_antigravity_error_inner(error, **kwargs) or {})
+        verdict.setdefault("reason", "unknown")
+        verdict.setdefault("retryable", True)
+        verdict.setdefault("should_compress", False)
+        if verdict["reason"] not in ANTIGRAVITY_VERDICT_REASONS:
+            verdict["reason"] = "unknown"
+        verdict["should_rotate_credential"] = False
+        verdict["should_fallback"] = False
+        return verdict
+    except Exception:
+        return {**_TERMINAL_VERDICT, "should_rotate_credential": False, "should_fallback": False}
+
+
+def _classify_antigravity_error_inner(
     error: Exception,
     *,
     status_code: int | None = None,
@@ -300,7 +330,7 @@ def _classify_antigravity_error(
     message: str = "",
     body: Any = None,
     model: str | None = None,
-) -> dict[str, Any] | None:
+) -> dict[str, Any]:
     """Classify agy CLI specific runtime errors so Hermes' smart failover /
     recovery pipeline triggers auto-compression, billing failover, or permanent auth abort.
     """
@@ -310,7 +340,7 @@ def _classify_antigravity_error(
             "retryable": False,
             "should_compress": False,
             "should_rotate_credential": False,
-            "should_fallback": True,
+            "should_fallback": False,
         }
     if getattr(error, "code", None) == "antigravity_quota":
         # Core's pool blames the entry it dispatched, not the @label account that answered, so any
@@ -374,7 +404,12 @@ def _classify_antigravity_error(
             "should_fallback": False,
             "should_compress": False,
         }
-    return None
+    if any(p in err_str for p in _OVERLOAD_PATTERNS):
+        return {"reason": "overloaded", "retryable": True, "should_compress": False}
+    if "code 429" in err_str or "resource_exhausted" in err_str:
+        # A 429 with no quota phrase: retryable, and not attributable to any account.
+        return {"reason": "upstream_rate_limit", "retryable": True, "should_compress": False}
+    return {"reason": "unknown", "retryable": True, "should_compress": False}
 
 
 # ProviderProfile optional field opt-ins.

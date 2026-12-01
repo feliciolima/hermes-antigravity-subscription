@@ -1449,6 +1449,9 @@ class AntigravityClient:
 
         effort_param = reasoning_effort or extra_kwargs.get("reasoning_effort")
         resolved_model, effort = self._resolve_model_and_effort(target.model, effort_param, account)
+        latched = _accounts.latched_quota(account_label, resolved_model, pinned=account_pinned)
+        if latched is not None:
+            raise latched
         messages_list = list(messages or [])
         # Hermes' streaming caller passes an httpx.Timeout, not a scalar; use
         # its read budget instead of silently falling back to the default.
@@ -1588,7 +1591,7 @@ class AntigravityClient:
                     native_block_retry=native_block_retry,
                     media_paths=turn_media_paths,
                     account_label=account_label,
-            account_pinned=account_pinned,
+                    account_pinned=account_pinned,
                 )
                 if stream:
                     return stream_iter
@@ -1651,7 +1654,7 @@ class AntigravityClient:
                         native_block_retry=native_block_retry,
                         media_paths=turn_media_paths,
                         account_label=account_label,
-            account_pinned=account_pinned,
+                        account_pinned=account_pinned,
                     )
                 try:
                     self._raise_if_cancelled()

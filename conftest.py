@@ -39,6 +39,10 @@ PROFILE_NAME = "antigravity-subscription-directsdk"
 
 _ISOLATED_HOME: Path | None = None
 
+# Importing run_agent runs hermes_bootstrap, which may os.execv a different interpreter and replace
+# pytest. This switch keeps it from doing so; set before any import that could reach core.
+os.environ["HERMES_DISABLE_LAZY_INSTALLS"] = "1"
+
 
 def _isolate_hermes_home() -> Path:
     """Point HERMES_HOME at an empty directory so discovery finds no plugins."""
@@ -79,6 +83,14 @@ def _source_tree_profile_wins():
     profile = PLUGIN.antigravity_profile
     if providers.get_provider_profile(PROFILE_NAME) is not profile:
         providers.register_provider(profile)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _fresh_quota_latch():
+    """The quota latch is process memory: no test may see another test's latched account."""
+    for name in ("accounts", f"{CANONICAL_MODULE}.accounts"):
+        importlib.import_module(name)._quota_latch.clear()
     yield
 
 

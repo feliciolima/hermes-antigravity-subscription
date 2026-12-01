@@ -1238,9 +1238,16 @@ class AntigravityPluginTests(unittest.TestCase):
 
     def test_profile_classify_api_error(self):
         profile = get_provider_profile("antigravity-subscription-directsdk")
-        hook = profile.classify_api_error
-        self.assertIsNotNone(hook)
-        self.assertTrue(callable(hook))
+        raw_hook = profile.classify_api_error
+        self.assertIsNotNone(raw_hook)
+        self.assertTrue(callable(raw_hook))
+
+        def hook(error):
+            # Round 3: every verdict also says rotate/fallback False (checked below), so compare the rest.
+            verdict = raw_hook(error)
+            self.assertFalse(verdict.pop("should_rotate_credential") or verdict.pop("should_fallback", False))
+            verdict.pop("should_fallback", None)
+            return verdict
 
         # Test subscriber fell behind / stalled
         verdict = hook(RuntimeError("subscriber fell behind updates, stalled for 5s"))
@@ -1252,7 +1259,7 @@ class AntigravityPluginTests(unittest.TestCase):
 
         # Test Go stream cancellation / context canceled is NOT context_overflow
         verdict3 = hook(RuntimeError("stream input cancelled: context canceled"))
-        self.assertIsNone(verdict3)
+        self.assertEqual(verdict3, {"reason": "unknown", "retryable": True, "should_compress": False})
 
         # Test max trajectory tokens
         verdict_traj = hook(RuntimeError("max_trajectory_tokens exceeded"))
@@ -1262,33 +1269,33 @@ class AntigravityPluginTests(unittest.TestCase):
         verdict_billing = hook(RuntimeError("Antigravity execution failed: Your AI credits balance is too low to continue."))
         self.assertEqual(
             verdict_billing,
-            {"reason": "unknown", "retryable": False, "should_compress": False, "should_rotate_credential": False, "should_fallback": False},
+            {"reason": "unknown", "retryable": False, "should_compress": False},
         )
 
         # Test daily or billing cap (billing)
         verdict_cap = hook(RuntimeError("Antigravity model error: daily or billing cap reached"))
         self.assertEqual(
             verdict_cap,
-            {"reason": "unknown", "retryable": False, "should_compress": False, "should_rotate_credential": False, "should_fallback": False},
+            {"reason": "unknown", "retryable": False, "should_compress": False},
         )
 
         # Test account verification required (auth_permanent)
         verdict_verify = hook(RuntimeError("Verify your account to continue: https://g.co/verify"))
         self.assertEqual(
             verdict_verify,
-            {"reason": "auth_permanent", "retryable": False, "should_fallback": False, "should_compress": False},
+            {"reason": "auth_permanent", "retryable": False, "should_compress": False},
         )
 
         # Test terms of service appeal required (auth_permanent)
         verdict_tos = hook(RuntimeError("Appeal a terms of service block at https://support.google.com/appeal"))
         self.assertEqual(
             verdict_tos,
-            {"reason": "auth_permanent", "retryable": False, "should_fallback": False, "should_compress": False},
+            {"reason": "auth_permanent", "retryable": False, "should_compress": False},
         )
 
-        # Test unrelated error returns None
+        # An unrelated error still gets a verdict: unknown and retryable, never None
         verdict4 = hook(RuntimeError("Invalid API key or unauthorized"))
-        self.assertIsNone(verdict4)
+        self.assertEqual(verdict4, {"reason": "unknown", "retryable": True, "should_compress": False})
 
         # Test unsupported_response_formats on profile
         self.assertEqual(profile.unsupported_response_formats, ("json_schema",))

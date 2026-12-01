@@ -112,7 +112,7 @@ class NativeBlockRetryTests(unittest.TestCase):
             terminate.assert_called_once_with(bad)
         verdict = classify_api_error(caught.exception, provider="antigravity-subscription-directsdk")
         self.assertEqual(verdict.reason, FailoverReason.incomplete_response)
-        self.assertTrue(verdict.should_fallback)
+        self.assertFalse(verdict.should_fallback)  # round 3: the hook never asks for a fallback
         self.assertFalse(verdict.retryable or verdict.should_compress or verdict.should_rotate_credential)
         self.assertIn("[HOST]", _sent(bad)[0])
         self.assertIsNone(client._native_block_note)

@@ -100,6 +100,22 @@ _FAKE_AGY = textwrap.dedent(
         if os.environ.get("FAKE_AGY_STDERR_EXTRA"):
             print(os.environ["FAKE_AGY_STDERR_EXTRA"], file=sys.stderr)
         sys.exit(3)
+    if os.environ.get("FAKE_AGY_SCENARIO") and "--model" in args:
+        # One step per agy start, in order (the last repeats): stdout lines, an optional log file
+        # (agy's own log is where a 429 shows up), stderr text, a hang, an exit code.
+        plan = json.loads(Path(os.environ["FAKE_AGY_SCENARIO"]).read_text())
+        n = sum(1 for row in open(log) if '"--model"' in row) - 1
+        step = plan[min(n, len(plan) - 1)]
+        for row in step.get("stdout", []):
+            print(row, flush=True)
+        if step.get("log"):
+            logdir = gem / "log"
+            logdir.mkdir(parents=True, exist_ok=True)
+            (logdir / "cli-fake.log").write_text(step["log"] + "\\n")
+        if step.get("stderr"):
+            print(step["stderr"], file=sys.stderr, flush=True)
+        __import__("time").sleep(step.get("hang", 0))
+        sys.exit(step.get("exit", 0))
     if os.environ.get("FAKE_AGY_QUOTA") and "--model" in args:
         # agy retries a 429 internally and says nothing on stdout; the only trace is its log line.
         logdir = gem / "log"
