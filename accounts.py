@@ -167,33 +167,42 @@ class AntigravityQuotaError(AccountError):
 # retry loop and the continuation request core sends after partial text are refused locally instead of
 # starting agy again. In memory only; a restart forgets it, which is the safe direction.
 QUOTA_LATCH_SECONDS = 60.0
+# Internal key of the login no registered account serves (legacy default login and the
+# ANTIGRAVITY_CONFIG_DIR override). Empty cannot be a label (validate_label needs 1+ characters),
+# so it never collides with a registered one, including an account literally named "default".
+DEFAULT_ACCOUNT_KEY = ""
+DEFAULT_ACCOUNT_LABEL = "default"  # display only; never a latch key
 _quota_latch: dict[tuple[str, str], tuple[float, str]] = {}
 _quota_latch_lock = threading.Lock()
 _quota_latch_clock = time.monotonic  # tests inject their own
 
 
-def latch_quota(account_label: str, model: str, detail: str = "") -> None:
-    """Remember a confirmed quota/credits error. The key is the served account and the bare model id."""
+def latch_quota(account_key: str, model: str, detail: str = "") -> None:
+    """Remember a confirmed quota/credits error. The key is the internal account key (DEFAULT_ACCOUNT_KEY for the unregistered login) and the bare model id."""
     now = _quota_latch_clock()
     with _quota_latch_lock:
         for key in [k for k, (until, _d) in _quota_latch.items() if until <= now]:
             del _quota_latch[key]
-        _quota_latch[(account_label, model)] = (now + QUOTA_LATCH_SECONDS, detail)
+        _quota_latch[(account_key, model)] = (now + QUOTA_LATCH_SECONDS, detail)
 
 
-def latched_quota(account_label: str, model: str, *, pinned: bool = False) -> AntigravityQuotaError | None:
+def latched_quota(account_key: str, model: str, *, pinned: bool = False) -> AntigravityQuotaError | None:
     """The typed error to raise instead of starting agy, or None when the pair is not latched."""
     now = _quota_latch_clock()
     with _quota_latch_lock:
-        hit = _quota_latch.get((account_label, model))
+        hit = _quota_latch.get((account_key, model))
         if hit is None:
             return None
         until, detail = hit
         if until <= now:
-            del _quota_latch[(account_label, model)]
+            del _quota_latch[(account_key, model)]
             return None
     return AntigravityQuotaError(
-        account_label, model, detail, pinned=pinned, checked_ago=QUOTA_LATCH_SECONDS - (until - now)
+        account_key or DEFAULT_ACCOUNT_LABEL,
+        model,
+        detail,
+        pinned=pinned,
+        checked_ago=QUOTA_LATCH_SECONDS - (until - now),
     )
 
 

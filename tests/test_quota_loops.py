@@ -43,7 +43,7 @@ PINNED = "felicioht4-flash-high@felicioht4"
 BARE = "felicioht4-flash-high"  # core's default account answers: the same account and latch key
 
 
-def run_turn(acct_env, tmp_path, steps, model):
+def run_turn(acct_env, tmp_path, steps, model, stall="60", login=""):
     scenario = tmp_path / "scenario.json"
     scenario.write_text(json.dumps(steps))
     env = {
@@ -56,7 +56,9 @@ def run_turn(acct_env, tmp_path, steps, model):
         "ANTIGRAVITY_COMMAND": str(acct_env.agy),
         "FAKE_AGY_LOG": str(acct_env.log),
         "FAKE_AGY_SCENARIO": str(scenario),
-        "ANTIGRAVITY_STREAM_STALL_SECONDS": "1",
+        "ANTIGRAVITY_STREAM_STALL_SECONDS": stall,
+        "PROBE_LOGIN": login,
+        **({"PROBE_LOG_FILE": os.environ["PROBE_LOG_FILE"]} if os.environ.get("PROBE_LOG_FILE") else {}),
     }
     done = subprocess.run(
         [sys.executable, str(PROBE), str(PLUGIN), model, str(scenario)],
@@ -78,7 +80,7 @@ def _inert(out):
 @pytest.mark.parametrize("model", [PINNED, BARE])
 def test_t5_immediate_quota_is_one_dispatch_and_terminal(acct_env, tmp_path, model):
     out = run_turn(acct_env, tmp_path, [_err(QUOTA)], model)
-    assert out["dispatches"] == 1 and out["failed"] and out["exit"] == 2
+    assert out["dispatches"] == 1 and out["failed"] and out["exit"] == out["cli_exit"] != 0, "core's own mapper decides the exit code"
     assert "felicioht4 is out of quota" in out["shown"]
     _inert(out)
     assert not out["fallback_asked"]
@@ -89,10 +91,35 @@ def test_t6_quota_after_text_fails_the_turn_with_partial_text_and_the_error(acct
     steps = [{"stdout": [INIT, _text("Partial answer."), _result(status="ERROR", error=QUOTA)], "exit": 1}]
     out = run_turn(acct_env, tmp_path, steps, model)
     assert out["dispatches"] == 1, "the refused continuation must not reach agy"
-    assert out["failed"] and out["exit"] == 2, "core must fail the turn, not end it quietly with exit 0"
+    assert out["failed"] and out["exit"] == out["cli_exit"] != 0, "core must fail the turn, not end it quietly with exit 0"
     assert "Partial answer." in out["shown"] and "felicioht4 is out of quota" in out["shown"]
     _inert(out)
     assert not out["fallback_asked"]
+
+
+MIXED_LOG = "attempt 1 failed (RESOURCE_EXHAUSTED: Individual quota reached. Resets in 1h2m3s.), retrying in 4s"
+
+
+@pytest.mark.parametrize("model", [PINNED, BARE])
+def test_t6_generic_result_error_with_quota_in_the_agy_log_is_the_quota_error(acct_env, tmp_path, model):
+    """Round 4: a generic 'interrupted' result must not hide the quota line agy logged for this request."""
+    steps = [{"stdout": [INIT, _text("Partial."), _result(status="ERROR", error="interrupted")],
+              "log": MIXED_LOG, "exit": 1}]
+    out = run_turn(acct_env, tmp_path, steps, model)
+    assert out["dispatches"] == 1 and out["failed"] and out["exit"] == out["cli_exit"] != 0
+    assert "felicioht4 is out of quota" in out["shown"]
+    _inert(out)
+    assert not out["fallback_asked"]
+
+
+@pytest.mark.parametrize("login", ["override", "legacy"])
+def test_t6_default_login_and_config_dir_override_latch_the_partial_response(acct_env, tmp_path, login):
+    """Round 4: the default login and ANTIGRAVITY_CONFIG_DIR store and look up one latch key."""
+    steps = [{"stdout": [INIT, _text("Partial answer."), _result(status="ERROR", error=QUOTA)], "exit": 1}]
+    model = "gemini-3.7-flash" if login == "override" else BARE  # an override serves only built-in ids
+    out = run_turn(acct_env, tmp_path, steps, model, login=login)
+    assert out["dispatches"] == 1, "the continuation after the partial text must be refused by the latch"
+    assert out["failed"] and "Partial answer." in out["shown"] and "out of quota" in out["shown"]
 
 
 @pytest.mark.parametrize("model", [PINNED, BARE])
@@ -138,7 +165,7 @@ def test_t8_explicit_overload_dispatches_as_on_main(acct_env, tmp_path, model):
 
 @pytest.mark.parametrize("model", [PINNED, BARE])
 def test_t8_stall_dispatches_as_on_main(acct_env, tmp_path, model):
-    out = run_turn(acct_env, tmp_path, [{"stdout": [INIT], "hang": 30, "exit": 1}], model)
+    out = run_turn(acct_env, tmp_path, [{"stdout": [INIT], "hang": 30, "exit": 1}], model, stall="1")
     assert out["dispatches"] == BASELINE["stall"] and out["failed"]
     assert "out of quota" not in out["shown"]
     _inert(out)

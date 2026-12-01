@@ -667,13 +667,13 @@ class AntigravityClient:
     def _set_binding(self, account: Any) -> None:
         self._account = account
         self._token_dir = account.config_dir if account is not None else None
-        self._bound_key = account.label if account is not None else ""
+        self._bound_key = self._key_of(account)
         if account is not None:
             logger.info("Antigravity client bound to account %s", account.label)
 
     @staticmethod
     def _key_of(account: Any) -> str:
-        return account.label if account is not None else ""
+        return account.label if account is not None else _accounts.DEFAULT_ACCOUNT_KEY
 
     def _ensure_bound(self, account: Any, *, have_worker_lock: bool) -> None:
         """Make this client's isolated HOME, token and env those of ``account`` before anything is spawned.
@@ -1444,12 +1444,12 @@ class AntigravityClient:
             )
         self._restore_pruned_workspace()
         self._request_state.key = self._key_of(account)
-        account_label = self._request_state.key
+        account_key = self._request_state.key
         account_pinned = _accounts.split_model_id(model)[1] is not None
 
         effort_param = reasoning_effort or extra_kwargs.get("reasoning_effort")
         resolved_model, effort = self._resolve_model_and_effort(target.model, effort_param, account)
-        latched = _accounts.latched_quota(account_label, resolved_model, pinned=account_pinned)
+        latched = _accounts.latched_quota(account_key, resolved_model, pinned=account_pinned)
         if latched is not None:
             raise latched
         messages_list = list(messages or [])
@@ -1590,7 +1590,7 @@ class AntigravityClient:
                     followup_segments=followup_segments,
                     native_block_retry=native_block_retry,
                     media_paths=turn_media_paths,
-                    account_label=account_label,
+                    account_label=account_key,
                     account_pinned=account_pinned,
                 )
                 if stream:
@@ -1653,7 +1653,7 @@ class AntigravityClient:
                         followup_segments=followup_segments,
                         native_block_retry=native_block_retry,
                         media_paths=turn_media_paths,
-                        account_label=account_label,
+                        account_label=account_key,
                         account_pinned=account_pinned,
                     )
                 try:
@@ -1681,6 +1681,6 @@ class AntigravityClient:
                 tool_choice=tool_choice,
                 stream=stream,
                 media_paths=turn_media_paths,
-                account_label=account_label,
+                account_label=account_key,
             account_pinned=account_pinned,
             )

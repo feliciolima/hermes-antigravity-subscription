@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from typing import Any, Generator, Iterator, NamedTuple
 
 try:
-    from .accounts import AntigravityQuotaError, latch_quota
+    from .accounts import DEFAULT_ACCOUNT_LABEL, AntigravityQuotaError, latch_quota
     from .custom_agent import note_custom_agent_rejection
     from .process import _check_early_quota_error, redact_agy_text
     from .prompt import (
@@ -34,7 +34,7 @@ try:
         media_reference_paths,
     )
 except ImportError:
-    from accounts import AntigravityQuotaError, latch_quota
+    from accounts import DEFAULT_ACCOUNT_LABEL, AntigravityQuotaError, latch_quota
     from custom_agent import note_custom_agent_rejection
     from process import _check_early_quota_error, redact_agy_text
     from prompt import (
@@ -377,8 +377,15 @@ class AntigravityStream(Iterator[Any]):
         account_label: str = "",
         account_pinned: bool = False,
     ):
-        self.account_label = account_label or "default"
+        # ``account_label`` is the client's internal account key (empty for the default login and the
+        # config-directory override, which no registered label can equal). The latch uses the key;
+        # messages use the display label.
+        self.account_key = account_label
+        self.account_label = account_label or DEFAULT_ACCOUNT_LABEL
         self.account_pinned = account_pinned
+        # The agy log directory of THIS request, captured now: the client can rebind to another
+        # account's home before the failure is evaluated.
+        self._gemini_dir = getattr(client, "_isolated_gemini_dir", None)
         self._start_wall: float | None = None
         self._result_error: object = None
         # Loud pairing, not a defaulted bool (review nit): a future site
@@ -485,7 +492,7 @@ class AntigravityStream(Iterator[Any]):
         text = str(detail)
         if _QUOTA_TEXT_RE.search(text):
             detail = redact_agy_text(text)
-            latch_quota(self.account_label, self.model, detail)
+            latch_quota(self.account_key, self.model, detail)
             return AntigravityQuotaError(self.account_label, self.model, detail, pinned=self.account_pinned)
         return RuntimeError(f"Antigravity model error: {detail}")
 
@@ -498,15 +505,17 @@ class AntigravityStream(Iterator[Any]):
         """
         if getattr(exc, "code", None) == "antigravity_quota":
             return exc
-        evidence = self._early_error or self._result_error
-        gemini_dir = getattr(self.client, "_isolated_gemini_dir", None)
-        if not evidence and gemini_dir and self._start_wall is not None:
+        # Every source is judged for confirmed quota before any generic error wins: a result such as
+        # "interrupted" must not hide a quota line in the log of the same request.
+        sources = [self._early_error, self._result_error]
+        if self._gemini_dir and self._start_wall is not None:
             with contextlib.suppress(Exception):
-                evidence = _check_early_quota_error(gemini_dir, min_mtime=self._start_wall)
-        if evidence:
-            typed = self._model_error(evidence)
-            if getattr(typed, "code", None) == "antigravity_quota":
-                return typed
+                sources.append(_check_early_quota_error(self._gemini_dir, min_mtime=self._start_wall))
+        for evidence in sources:
+            if evidence and _QUOTA_TEXT_RE.search(str(evidence)):
+                typed = self._model_error(evidence)
+                if getattr(typed, "code", None) == "antigravity_quota":
+                    return typed
         return exc
 
     def _raise_if_cancelled(self) -> None:
@@ -1157,7 +1166,7 @@ class AntigravityStream(Iterator[Any]):
         last_stdout_at: float | None = None
         stall_done: threading.Event | None = None
 
-        gemini_dir = getattr(self.client, "_isolated_gemini_dir", None)
+        gemini_dir = self._gemini_dir
         watchdog_stop = threading.Event()
         watchdog_thread: threading.Thread | None = None
 

@@ -52,10 +52,10 @@ def _proc(event_lines: list[str], *, poll: int | None = 0):
     return proc
 
 
-def _stream(events: list[dict], *, tools: bool = True, is_worker: bool = False):
+def _stream(events: list[dict], *, tools: bool = True, is_worker: bool = False, gemini_dir=None):
     proc = _proc([json.dumps(event) for event in events])
     client = MagicMock()
-    client._isolated_gemini_dir = None
+    client._isolated_gemini_dir = gemini_dir  # the stream captures it when the request starts
     stream = AntigravityStream(
         proc=proc,
         client=client,

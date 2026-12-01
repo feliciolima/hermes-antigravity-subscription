@@ -106,6 +106,11 @@ _FAKE_AGY = textwrap.dedent(
         plan = json.loads(Path(os.environ["FAKE_AGY_SCENARIO"]).read_text())
         n = sum(1 for row in open(log) if '"--model"' in row) - 1
         step = plan[min(n, len(plan) - 1)]
+        if "--input-format" in args:
+            # A real worker reads the user turn before it answers. Without this a fast scripted
+            # exit races the client's stdin write: BrokenPipe makes the plugin respawn once (a
+            # 19th dispatch instead of 18), so counts depended on machine load.
+            sys.stdin.readline()
         for row in step.get("stdout", []):
             print(row, flush=True)
         if step.get("log"):

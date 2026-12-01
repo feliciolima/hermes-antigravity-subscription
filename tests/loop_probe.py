@@ -3,7 +3,9 @@
 Run by tests/test_quota_loops.py (and by hand against another checkout for a baseline):
     python loop_probe.py PLUGIN_DIR MODEL SCENARIO_JSON
 The parent sets HOME, HERMES_HOME, ANTIGRAVITY_COMMAND, FAKE_AGY_* and HERMES_DISABLE_LAZY_INSTALLS=1.
-Synthetic tokens only. Prints one JSON line; exit code is core's one-shot rule (failed -> 2).
+Synthetic tokens only. Prints one JSON line; the exit code is whatever core's own one-shot mapper
+(``hermes_cli.cli_single_query._single_query_exit_code``) returns for the turn result.
+PROBE_LOGIN: "" (registered accounts), "override" (ANTIGRAVITY_CONFIG_DIR) or "legacy" (default login).
 """
 import importlib.util
 import json
@@ -25,6 +27,10 @@ entry = importlib.util.module_from_spec(spec)
 sys.modules["antigravity_plugin_entry"] = entry
 spec.loader.exec_module(entry)
 
+if os.environ.get("PROBE_LOG_FILE"):
+    import logging
+    logging.basicConfig(filename=os.environ["PROBE_LOG_FILE"], level=logging.INFO, format="%(created).3f %(name)s %(message)s")
+
 import accounts  # noqa: E402
 import run_agent  # noqa: E402  (core's bootstrap may re-exec; the sentinel below catches it)
 
@@ -32,6 +38,7 @@ if sys.executable != EXPECTED_PYTHON:
     sys.exit("bootstrap relaunched")
 
 import providers  # noqa: E402
+from hermes_cli.cli_single_query import _single_query_exit_code  # noqa: E402  core's real one-shot mapper
 from agent.credential_pool import load_pool  # noqa: E402
 from client import AntigravityClient  # noqa: E402
 
@@ -42,6 +49,18 @@ for label in LABELS:
     d.mkdir(parents=True, exist_ok=True)
     (d / "jetski-standalone-oauth-token").write_text(f"{label} placeholder-token")
 pool = load_pool(PROVIDER)
+
+LOGIN = os.environ.get("PROBE_LOGIN", "")
+if LOGIN == "override":  # explicit upstream override: resolve_selected() answers None
+    cfg = Path(os.environ["HOME"]) / "override-dir"
+    cfg.mkdir(parents=True, exist_ok=True)
+    (cfg / "jetski-standalone-oauth-token").write_text("felicioht4 placeholder-token")
+    os.environ["ANTIGRAVITY_CONFIG_DIR"] = str(cfg)
+elif LOGIN == "legacy":  # the pre-multi-account default login: no selection, token in HOME
+    home_gem = Path(os.environ["HOME"]) / ".gemini" / "antigravity-cli"
+    home_gem.mkdir(parents=True, exist_ok=True)
+    (home_gem / "jetski-standalone-oauth-token").write_text("felicioht4 placeholder-token")
+    accounts.resolve_selected = lambda: None
 
 with patch("model_tools.get_tool_definitions", return_value=[]), patch(
     "model_tools.check_toolset_requirements", return_value={}
@@ -72,7 +91,10 @@ streamed: list[str] = []
 
 import agent.retry_utils as retry_utils  # noqa: E402
 
+# Every wait core can choose is injected to zero, so a run's length and dispatch count never depend on the clock.
 retry_utils.jittered_backoff = lambda *a, **k: 0.0
+retry_utils.adaptive_rate_limit_backoff = lambda retry_count, *a, default_wait=0.0, **k: (0.0, None)
+retry_utils.provider_retry_after_seconds = lambda *a, **k: None
 os.environ["HERMES_STREAM_RETRIES"] = "0"
 with patch.object(agent, "_persist_session"), patch.object(agent, "_save_trajectory"), patch.object(
     agent, "_cleanup_task_resources"
@@ -93,6 +115,7 @@ print("PROBE " + json.dumps({
     "failed": failed,
     "final": str(result.get("final_response") or ""),
     "streamed": "".join(streamed),
+    "cli_exit": _single_query_exit_code(result),
 }))
 client.close()
-sys.exit(2 if failed else 0)
+sys.exit(_single_query_exit_code(result))

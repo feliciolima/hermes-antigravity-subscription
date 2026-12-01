@@ -193,8 +193,7 @@ def test_t3_an_incomplete_frame_without_quota_evidence_still_fails_as_before():
 def test_t3_quota_from_the_agy_log_beats_an_incomplete_tool_frame(tmp_path):
     (tmp_path / "log").mkdir()
     events = [{"event": "step_update", "step_update": {"text_delta": '<tool_call>{"id": "a", "type"'}}]
-    stream, proc, client = _stream(events, tools=True)
-    client._isolated_gemini_dir = tmp_path
+    stream, proc, client = _stream(events, tools=True, gemini_dir=tmp_path)
     (tmp_path / "log" / "cli-x.log").write_text(
         f"I0921 21:19:51.264799 299 run.go:395] Run: attempt 1 failed ({QUOTA}), retrying in 4s\n"
     )

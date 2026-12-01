@@ -303,6 +303,18 @@ _TERMINAL_VERDICT = {"reason": "unknown", "retryable": False, "should_compress":
 _OVERLOAD_PATTERNS = ("overloaded", "no capacity", "capacity available", "try again later")
 
 
+def _is_structured_429(error: Any, status_code: Any, error_code: Any) -> bool:
+    """HTTP 429 carried as data rather than text: status, error code, response status or SDK class."""
+    response = getattr(error, "response", None)
+    candidates = (status_code, getattr(error, "status_code", None), getattr(response, "status_code", None))
+    if any(str(c) == "429" for c in candidates if c is not None):
+        return True
+    codes = (error_code, getattr(error, "code", None), getattr(error, "error_code", None))
+    if any(str(c).strip().lower() in ("429", "resource_exhausted") for c in codes if c is not None):
+        return True
+    return any(cls.__name__ == "RateLimitError" for cls in type(error).__mro__)
+
+
 def _classify_antigravity_error(error: Any, **kwargs: Any) -> dict[str, Any]:
     """Total and pool-inert: always a verdict from ANTIGRAVITY_VERDICT_REASONS, never rotate or fallback.
 
@@ -406,8 +418,9 @@ def _classify_antigravity_error_inner(
         }
     if any(p in err_str for p in _OVERLOAD_PATTERNS):
         return {"reason": "overloaded", "retryable": True, "should_compress": False}
-    if "code 429" in err_str or "resource_exhausted" in err_str:
-        # A 429 with no quota phrase: retryable, and not attributable to any account.
+    if "code 429" in err_str or "resource_exhausted" in err_str or _is_structured_429(error, status_code, error_code):
+        # A 429 with no quota phrase (text or structured status/code/SDK class): retryable, and not
+        # attributable to any account. Reached only after confirmed quota and explicit overload.
         return {"reason": "upstream_rate_limit", "retryable": True, "should_compress": False}
     return {"reason": "unknown", "retryable": True, "should_compress": False}
 
