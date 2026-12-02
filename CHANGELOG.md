@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.35+multi.7
+
+- Fix: confirmed quota/credits evidence in agy's log is never hidden by a newer ambiguous `RESOURCE_EXHAUSTED ... code 429` line. One helper (`process._check_early_quota_error`) picks the newest confirmed line first, else the newest ambiguous one, and returns it with its kind (`QuotaHit.kind`). The watchdog, both exit-code paths and `_final_error` all read that kind; none re-infers it from the text. Confirmed is the typed quota error and sets the latch; ambiguous stays the retryable `upstream_rate_limit`, with no latch. The watchdog still ends agy early on either kind.
+- Fix: the log is read per turn. The client snapshots each `cli-*.log` (device, inode, size) before the turn is written to agy or agy is spawned (`snapshot_agy_logs`, `client.py`), and the scan reads only bytes written after it: appended bytes of known files, whole new files, and a truncated or replaced file from its start (16 KiB cap per file on the new bytes). A line a previous turn left in the same file can no longer latch the account. Without a snapshot the old newest-file scan with the `min_mtime` filter stays.
+- Known limit: a file rewritten in place to a size at least as large as before, with the same inode, is not seen as new.
+- Tests: `tests/test_quota_round5.py`; `loop_probe.py` can run a second turn (`PROBE_TURN2`).
+
 ## 1.0.35+multi.6
 
 - Fix: the classify hook is total and pool-inert. It never raises or returns nothing, answers only reasons from an allowlist (`ANTIGRAVITY_VERDICT_REASONS`, all names that exist in core's `FailoverReason`), and never asks for rotation or fallback. An ambiguous 429 (`RESOURCE_EXHAUSTED`/`code 429` without a quota phrase) is `upstream_rate_limit`, an overload text is `overloaded`; both keep a bounded retry (3 dispatches at most) and mark no pool row. Confirmed quota/credits stay `unknown`, not retryable.

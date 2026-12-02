@@ -1118,18 +1118,116 @@ def build_child_env(isolated_home: Path | str, account_mode: bool = False) -> di
     return env
 
 
+QUOTA_CONFIRMED = "quota"
+QUOTA_AMBIGUOUS = "ambiguous"
+_LOG_TAIL_BYTES = 16384
+
+
+class QuotaHit(str):
+    """A log line of interest: the redactable detail text, plus its ``kind``.
+
+    ``kind`` is QUOTA_CONFIRMED (credits phrases, or RESOURCE_EXHAUSTED with "Individual quota
+    reached" / "quota exceeded") or QUOTA_AMBIGUOUS (a bare RESOURCE_EXHAUSTED ... code 429, which
+    agy also prints for a transient rate limit). The precedence is decided once, by
+    ``_check_early_quota_error``; callers read ``kind`` and never re-infer it from the text.
+    """
+
+    kind: str = QUOTA_AMBIGUOUS
+
+    def __new__(cls, detail: str, kind: str) -> "QuotaHit":
+        obj = super().__new__(cls, detail)
+        obj.kind = kind
+        return obj
+
+
+class AgyLogSnapshot:
+    """Identity and size of every agy ``cli-*.log`` at one instant (taken before a turn is sent)."""
+
+    __slots__ = ("gemini_dir", "files")
+
+    def __init__(self, gemini_dir: str, files: dict[str, tuple[int, int, int]]) -> None:
+        self.gemini_dir = gemini_dir
+        self.files = files  # file name -> (st_dev, st_ino, size)
+
+
+def snapshot_agy_logs(gemini_dir: Path | str | None) -> AgyLogSnapshot | None:
+    """Record the agy logs as they are now, so a later scan reads only what this turn wrote."""
+    if not gemini_dir:
+        return None
+    files: dict[str, tuple[int, int, int]] = {}
+    with contextlib.suppress(OSError):
+        for path in (Path(gemini_dir) / "log").glob("cli-*.log"):
+            with contextlib.suppress(OSError):
+                st = path.stat()
+                files[path.name] = (st.st_dev, st.st_ino, st.st_size)
+    return AgyLogSnapshot(str(gemini_dir), files)
+
+
+def _classify_quota_line(line: str) -> QuotaHit | None:
+    lower_line = line.lower()
+    if (
+        "ai credits balance is too low" in lower_line
+        or "credits balance is too low" in lower_line
+        or "daily or billing cap" in lower_line
+    ):
+        return QuotaHit(line.strip(), QUOTA_CONFIRMED)
+    if "RESOURCE_EXHAUSTED" not in line:
+        return None
+    confirmed = "Individual quota reached" in line or "quota exceeded" in lower_line
+    if not confirmed and "code 429" not in line:
+        return None
+    kind = QUOTA_CONFIRMED if confirmed else QUOTA_AMBIGUOUS
+    start = line.find("RESOURCE_EXHAUSTED")
+    detail = line[start:]
+    retrying_idx = detail.rfind("), retrying in")
+    if retrying_idx != -1:
+        detail = detail[:retrying_idx]
+    if detail.count("(") < detail.count(")"):
+        detail = detail.rstrip(")")
+    return QuotaHit(detail.strip(), kind)
+
+
+def _pick_quota_hit(content: str) -> QuotaHit | None:
+    """Newest confirmed hit if any, else newest ambiguous one: a later generic 429 never hides it."""
+    ambiguous: QuotaHit | None = None
+    for line in reversed(content.splitlines()):
+        hit = _classify_quota_line(line)
+        if hit is None:
+            continue
+        if hit.kind == QUOTA_CONFIRMED:
+            return hit
+        if ambiguous is None:
+            ambiguous = hit
+    return ambiguous
+
+
+def _read_tail(path: Path, offset: int = 0) -> str:
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        f.seek(0, 2)
+        size = f.tell()
+        f.seek(max(offset, size - _LOG_TAIL_BYTES, 0))
+        return f.read()
+
+
 def _check_early_quota_error(
     gemini_dir: Path | str | None,
     min_mtime: float | None = None,
-) -> str | None:
+    snapshot: AgyLogSnapshot | None = None,
+) -> QuotaHit | None:
     """Check isolated agy logs for early RESOURCE_EXHAUSTED / 429 quota exhaustion.
 
     agy internally retries 429s up to 8 times with exponential backoff (~140s)
     without emitting anything to stdout. Detecting this early allows fast failover.
 
-    ``min_mtime`` is wall-clock epoch seconds (``time.time()``), the same clock
-    as ``st_mtime``. Callers must not pass ``time.monotonic()``: it is not an
-    epoch timestamp, so the comparison would treat every log as current.
+    Returns a ``QuotaHit`` (a ``str`` carrying ``.kind``): confirmed quota/credits evidence wins
+    over an ambiguous 429 line wherever the two sit.
+
+    ``snapshot`` (``snapshot_agy_logs``, taken before the turn was sent) makes the scan read only
+    the bytes written after it: appended bytes of known files, whole new files, and a file
+    truncated or replaced (new inode, or smaller than before) from the start. Then the mtime is
+    not a turn boundary at all. Without a snapshot the newest log is read, filtered by
+    ``min_mtime``: wall-clock epoch seconds (``time.time()``), the same clock as ``st_mtime``.
+    Callers must not pass ``time.monotonic()``.
     """
     if not gemini_dir:
         return None
@@ -1138,6 +1236,30 @@ def _check_early_quota_error(
         return None
 
     try:
+        if snapshot is not None and snapshot.gemini_dir == str(gemini_dir):
+            best_confirmed: QuotaHit | None = None
+            best_ambiguous: QuotaHit | None = None
+            entries = []
+            for path in log_dir.glob("cli-*.log"):
+                with contextlib.suppress(OSError):
+                    entries.append((path.stat().st_mtime, path))
+            for _mtime, path in sorted(entries):  # oldest first, so a later file overrides
+                st = path.stat()
+                known = snapshot.files.get(path.name)
+                offset = 0
+                if known is not None and known[0] == st.st_dev and known[1] == st.st_ino and st.st_size >= known[2]:
+                    offset = known[2]
+                if st.st_size <= offset:
+                    continue
+                hit = _pick_quota_hit(_read_tail(path, offset))
+                if hit is None:
+                    continue
+                if hit.kind == QUOTA_CONFIRMED:
+                    best_confirmed = hit
+                else:
+                    best_ambiguous = hit
+            return best_confirmed or best_ambiguous
+
         log_files = sorted(
             log_dir.glob("cli-*.log"),
             key=lambda p: p.stat().st_mtime,
@@ -1151,36 +1273,7 @@ def _check_early_quota_error(
             # Allow 2.0s margin for filesystem timestamp resolution
             if latest_log.stat().st_mtime < (min_mtime - 2.0):
                 return None
-
-        with open(latest_log, "r", encoding="utf-8", errors="ignore") as f:
-            f.seek(0, 2)
-            size = f.tell()
-            f.seek(max(0, size - 16384))
-            content = f.read()
-
-        for line in reversed(content.splitlines()):
-            lower_line = line.lower()
-            if (
-                "ai credits balance is too low" in lower_line
-                or "credits balance is too low" in lower_line
-                or "daily or billing cap" in lower_line
-            ):
-                return line.strip()
-            if "RESOURCE_EXHAUSTED" in line and (
-                "Individual quota reached" in line
-                or "quota exceeded" in lower_line
-                or "code 429" in line
-            ):
-                start = line.find("RESOURCE_EXHAUSTED")
-                if start != -1:
-                    detail = line[start:]
-                    retrying_idx = detail.rfind("), retrying in")
-                    if retrying_idx != -1:
-                        detail = detail[:retrying_idx]
-                    if detail.count("(") < detail.count(")"):
-                        detail = detail.rstrip(")")
-                    return detail.strip()
-                return line.strip()
+        return _pick_quota_hit(_read_tail(latest_log))
     except Exception:
         pass
     return None

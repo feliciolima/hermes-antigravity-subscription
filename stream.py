@@ -19,7 +19,7 @@ from typing import Any, Generator, Iterator, NamedTuple
 try:
     from .accounts import DEFAULT_ACCOUNT_LABEL, AntigravityQuotaError, latch_quota
     from .custom_agent import note_custom_agent_rejection
-    from .process import _check_early_quota_error, redact_agy_text
+    from .process import QUOTA_CONFIRMED, QuotaHit, _check_early_quota_error, redact_agy_text
     from .prompt import (
         _TOOL_CALL_CLOSE,
         _canonical_tool_call_arguments,
@@ -36,7 +36,7 @@ try:
 except ImportError:
     from accounts import DEFAULT_ACCOUNT_LABEL, AntigravityQuotaError, latch_quota
     from custom_agent import note_custom_agent_rejection
-    from process import _check_early_quota_error, redact_agy_text
+    from process import QUOTA_CONFIRMED, QuotaHit, _check_early_quota_error, redact_agy_text
     from prompt import (
         _TOOL_CALL_CLOSE,
         _canonical_tool_call_arguments,
@@ -376,6 +376,7 @@ class AntigravityStream(Iterator[Any]):
         media_paths: set[str] | frozenset[str] | None = None,
         account_label: str = "",
         account_pinned: bool = False,
+        log_snapshot: Any = None,
     ):
         # ``account_label`` is the client's internal account key (empty for the default login and the
         # config-directory override, which no registered label can equal). The latch uses the key;
@@ -387,6 +388,9 @@ class AntigravityStream(Iterator[Any]):
         # account's home before the failure is evaluated.
         self._gemini_dir = getattr(client, "_isolated_gemini_dir", None)
         self._start_wall: float | None = None
+        # The agy logs as they were before this request was sent (process.snapshot_agy_logs): the
+        # log scan reads only what was written after it. None keeps the mtime-based scan.
+        self._log_snapshot = log_snapshot
         self._result_error: object = None
         # Loud pairing, not a defaulted bool (review nit): a future site
         # passing worker_lock WITHOUT worker_lock_held would silently never
@@ -467,7 +471,7 @@ class AntigravityStream(Iterator[Any]):
         self._closed = False
         self._interrupted = False
         self._finished = False
-        self._early_error: str | None = None
+        self._early_error: str | None = None  # a process.QuotaHit when it came from the log
         # Issue #65. Set by the stall watchdog thread while it lives. The
         # thread itself never references the stream (see _stream_generator),
         # so an abandoned stream stays collectable.
@@ -488,13 +492,24 @@ class AntigravityStream(Iterator[Any]):
         return self
 
     def _model_error(self, detail: object) -> RuntimeError:
-        """The error for agy's reported failure: a quota/billing one names the account and is typed."""
+        """The error for agy's reported failure: a quota/billing one names the account and is typed.
+
+        A log hit carries its kind (process.QuotaHit): confirmed is typed and latched, ambiguous
+        (a bare 429) is the retryable generic error. Any other text is judged by its words.
+        """
         text = str(detail)
-        if _QUOTA_TEXT_RE.search(text):
+        confirmed = detail.kind == QUOTA_CONFIRMED if isinstance(detail, QuotaHit) else bool(_QUOTA_TEXT_RE.search(text))
+        if confirmed:
             detail = redact_agy_text(text)
             latch_quota(self.account_key, self.model, detail)
             return AntigravityQuotaError(self.account_label, self.model, detail, pinned=self.account_pinned)
         return RuntimeError(f"Antigravity model error: {detail}")
+
+    def _log_quota_hit(self, gemini_dir: Any, start_wall: float | None) -> Any:
+        """The one reader of agy's log for every caller (watchdog, exit paths, _final_error)."""
+        if self._log_snapshot is not None:
+            return _check_early_quota_error(gemini_dir, min_mtime=start_wall, snapshot=self._log_snapshot)
+        return _check_early_quota_error(gemini_dir, min_mtime=start_wall)
 
     def _final_error(self, exc: Exception) -> Exception:
         """The one exit for a failed stream. Quota/credits evidence beats every other cause.
@@ -510,9 +525,12 @@ class AntigravityStream(Iterator[Any]):
         sources = [self._early_error, self._result_error]
         if self._gemini_dir and self._start_wall is not None:
             with contextlib.suppress(Exception):
-                sources.append(_check_early_quota_error(self._gemini_dir, min_mtime=self._start_wall))
+                sources.append(self._log_quota_hit(self._gemini_dir, self._start_wall))
         for evidence in sources:
-            if evidence and _QUOTA_TEXT_RE.search(str(evidence)):
+            if not evidence:
+                continue
+            is_quota = evidence.kind == QUOTA_CONFIRMED if isinstance(evidence, QuotaHit) else bool(_QUOTA_TEXT_RE.search(str(evidence)))
+            if is_quota:
                 typed = self._model_error(evidence)
                 if getattr(typed, "code", None) == "antigravity_quota":
                     return typed
@@ -1175,7 +1193,7 @@ class AntigravityStream(Iterator[Any]):
                 while not watchdog_stop.wait(timeout=0.3):
                     if time.monotonic() - start_time < 1.0:
                         continue
-                    quota_err = _check_early_quota_error(gemini_dir, min_mtime=start_wall)
+                    quota_err = self._log_quota_hit(gemini_dir, start_wall)
                     if quota_err:
                         self._early_error = quota_err
                         logger.warning(
@@ -1652,7 +1670,7 @@ class AntigravityStream(Iterator[Any]):
                 # not this exit-code one. A real nonzero exit keeps the
                 # quota/exit-code raise's priority over the generic one.
                 if not neutralized_tool_step and not has_tool_calls and not has_content and returncode not in (None, 0):
-                    quota_err = _check_early_quota_error(gemini_dir, min_mtime=start_wall)
+                    quota_err = self._log_quota_hit(gemini_dir, start_wall)
                     if quota_err:
                         raise self._model_error(quota_err)
                     err_detail = error_msg or stderr_out.strip() or f"Process exited with return code {returncode}"
@@ -1729,7 +1747,7 @@ class AntigravityStream(Iterator[Any]):
 
                 worker_exit = self.proc.poll()
                 if not neutralized_tool_step and not has_tool_calls and not has_content and worker_exit not in (None, 0):
-                    quota_err = _check_early_quota_error(gemini_dir, min_mtime=start_wall)
+                    quota_err = self._log_quota_hit(gemini_dir, start_wall)
                     if quota_err:
                         raise self._model_error(quota_err)
                     stderr_out = self._get_stderr_tail()

@@ -43,7 +43,7 @@ PINNED = "felicioht4-flash-high@felicioht4"
 BARE = "felicioht4-flash-high"  # core's default account answers: the same account and latch key
 
 
-def run_turn(acct_env, tmp_path, steps, model, stall="60", login=""):
+def run_turn(acct_env, tmp_path, steps, model, stall="60", login="", turn2=False):
     scenario = tmp_path / "scenario.json"
     scenario.write_text(json.dumps(steps))
     env = {
@@ -58,6 +58,7 @@ def run_turn(acct_env, tmp_path, steps, model, stall="60", login=""):
         "FAKE_AGY_SCENARIO": str(scenario),
         "ANTIGRAVITY_STREAM_STALL_SECONDS": stall,
         "PROBE_LOGIN": login,
+        **({"PROBE_TURN2": "1"} if turn2 else {}),
         **({"PROBE_LOG_FILE": os.environ["PROBE_LOG_FILE"]} if os.environ.get("PROBE_LOG_FILE") else {}),
     }
     done = subprocess.run(

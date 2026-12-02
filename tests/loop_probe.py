@@ -103,6 +103,27 @@ with patch.object(agent, "_persist_session"), patch.object(agent, "_save_traject
 ), patch.object(agent, "_try_activate_fallback", return_value=False) as fallback:
     result = agent.run_conversation("Synthetic test", stream_callback=streamed.append)
 
+turn2: dict = {}
+if os.environ.get("PROBE_TURN2"):
+    # Round 5: a second turn of the same conversation, after the quota latch expired (cleared). The agy
+    # log still holds turn 1's quota line; turn 2 ends with a generic error and must not read it.
+    accounts._quota_latch.clear()
+    shown1 = "".join(streamed) + str(result.get("final_response") or "")
+    streamed2: list[str] = []
+    with patch.object(agent, "_persist_session"), patch.object(agent, "_save_trajectory"), patch.object(
+        agent, "_cleanup_task_resources"
+    ), patch.object(agent, "_create_request_openai_client", return_value=agent.client), patch.object(
+        agent, "_close_request_openai_client"
+    ), patch.object(agent, "_try_activate_fallback", return_value=False):
+        result2 = agent.run_conversation(
+            "Synthetic second turn", conversation_history=result.get("messages"), stream_callback=streamed2.append
+        )
+    turn2 = {
+        "turn2_first_shown": shown1,
+        "turn2_shown": "".join(streamed2) + str(result2.get("final_response") or ""),
+        "turn2_failed": bool(result2.get("failed") or result2.get("partial") or result2.get("completed") is False),
+    }
+
 log = Path(os.environ["FAKE_AGY_LOG"])
 rows = [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
 marked = [e.label for e in pool.entries() if e.last_status or e.last_error_reason or e.last_error_code or e.model_cooldowns]
@@ -116,6 +137,7 @@ print("PROBE " + json.dumps({
     "final": str(result.get("final_response") or ""),
     "streamed": "".join(streamed),
     "cli_exit": _single_query_exit_code(result),
+    **turn2,
 }))
 client.close()
 sys.exit(_single_query_exit_code(result))

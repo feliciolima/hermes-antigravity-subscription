@@ -50,6 +50,7 @@ try:
         resolve_agy_command,
         resolve_real_token_path,
         setup_isolated_home,
+        snapshot_agy_logs,
         start_stderr_drainer,
         sync_isolated_token,
         terminate_process,
@@ -98,6 +99,7 @@ except ImportError:
         resolve_agy_command,
         resolve_real_token_path,
         setup_isolated_home,
+        snapshot_agy_logs,
         start_stderr_drainer,
         sync_isolated_token,
         terminate_process,
@@ -1357,6 +1359,8 @@ class AntigravityClient:
             self._raise_if_cancelled()
             self._require_binding_locked()
             self._sync_token()
+            # Before agy exists and before the turn is written: its log is read only from here on.
+            log_snapshot = snapshot_agy_logs(self._isolated_gemini_dir)
             proc = subprocess.Popen(
                 cmd_args,
                 stdin=subprocess.PIPE,
@@ -1408,6 +1412,7 @@ class AntigravityClient:
             media_paths=media_paths,
             account_label=account_label,
             account_pinned=account_pinned,
+            log_snapshot=log_snapshot,
         )
         if stream:
             return stream_iter
@@ -1485,6 +1490,9 @@ class AntigravityClient:
                 # release our turn without discarding a healthy conversation.
                 self._worker_lock.release()
                 raise
+            # Before the turn is written to the worker (or the worker is spawned): the agy log is read
+            # only from here on, so a line an earlier turn left in the same file is never this turn's.
+            log_snapshot = snapshot_agy_logs(self._isolated_gemini_dir)
             try:
                 native_block_retry = self._take_native_block_note(messages_list) and bool(tools)
                 retry_note = "\n\n" + _NATIVE_BLOCK_NOTE if native_block_retry else ""
@@ -1592,6 +1600,7 @@ class AntigravityClient:
                     media_paths=turn_media_paths,
                     account_label=account_key,
                     account_pinned=account_pinned,
+                    log_snapshot=log_snapshot,
                 )
                 if stream:
                     return stream_iter
@@ -1626,6 +1635,7 @@ class AntigravityClient:
                         effort,
                         conversation_id=None if followup_segments else self._worker_conversation_id,
                     )
+                    log_snapshot = snapshot_agy_logs(self._isolated_gemini_dir)  # a new attempt: its own boundary
                     event_msg = {"event": "user", "message": {"content": prompt_payload}}
                     try:
                         self._raise_if_cancelled()
@@ -1655,6 +1665,7 @@ class AntigravityClient:
                         media_paths=turn_media_paths,
                         account_label=account_key,
                         account_pinned=account_pinned,
+                        log_snapshot=log_snapshot,
                     )
                 try:
                     self._raise_if_cancelled()
